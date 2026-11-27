@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.pytest-tmp-*/
+codex_harness/ui/node_modules/
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
