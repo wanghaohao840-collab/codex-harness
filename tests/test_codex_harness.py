@@ -780,10 +780,14 @@ def test_dispatch_command_overrides_codex_home_isolation_and_error_dedup(tmp_pat
     cmd_fresh = dispatch_svc._build_codex_command("codex.exe", ws, routing, resume_thread_id=None)
     assert 'web_search="disabled"' in cmd_fresh
     assert "mcp_servers.codex-harness.enabled=false" in cmd_fresh
+    if sys.platform == "win32":
+        assert 'windows.sandbox="unelevated"' in cmd_fresh
 
     cmd_resume = dispatch_svc._build_codex_command("codex.exe", ws, routing, resume_thread_id="thread-abc")
     assert 'web_search="disabled"' in cmd_resume
     assert 'sandbox_mode="read-only"' in cmd_resume
+    if sys.platform == "win32":
+        assert 'windows.sandbox="unelevated"' in cmd_resume
 
     monkeypatch.setenv("CODEX_HOME", str(ws))
     child_env = dispatch_svc._build_child_env(ws)
@@ -961,10 +965,34 @@ def test_dispatch_auto_forks_on_active_writer_thread_conflict(
     assert "resume" in calls[0]["cmd"]  # type: ignore[operator]
     assert "resume" not in calls[1]["cmd"]  # type: ignore[operator]
     retry_prompt = str(calls[1]["prompt"])
-    assert "Inherited Context" in retry_prompt
+    assert retry_prompt.startswith("# Antigravity -> Codex Explicit Dispatch")
+    assert "## Inherited Context" in retry_prompt
     assert "核对 Worker 租约并发拒写边界" in retry_prompt
     assert "app/qa_worker.py" in retry_prompt or "qa_worker.py" in retry_prompt
     assert "已完成第一轮租约竞态排查" in retry_prompt
+
+    # 验证标题提取跳过 Inherited Context 与显式协议头，并准确生成只读审查 Objective
+    from codex_harness.repository.session_repository import _make_title_from_prompt
+
+    assert (
+        _make_title_from_prompt(
+            "## Inherited Context (forked because thread `abc` is locked)\n# Antigravity -> Codex Explicit Dispatch\nTitle: 核查租约拒写边界\n",
+            "fallback",
+        )
+        == "核查租约拒写边界"
+    )
+    server = build_default_server(workspace=ws, data_dir=tmp_path / "data2", session_roots=[sessions_dir])
+    review_infer = server.call_tool(
+        "codex_infer_dispatch_spec",
+        {
+            "title": "Inherited Context (forked because thread `01a2` is locked)",
+            "workspace": str(ws),
+            "task_type": "review_concurrency",
+        },
+    )["structuredContent"]
+    assert "Inherited Context" not in review_infer["suggested_title"]
+    assert "只读" in review_infer["objective"]
+    assert "完成受控实现" not in review_infer["objective"]
 
     saved = dispatch_repo.get("run-lock-001")
     assert saved is not None

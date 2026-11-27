@@ -168,7 +168,9 @@ class DispatchService:
         """构造非交互 codex exec（或 resume）命令行参数，Prompt 通过 stdin（`-`）传入。"""
         # NOTE: 显式关闭 web_search（规避 ~/.codex/config.toml 中 web_search="indexed" 在
         # openai-http 接口上序列化不支持字段 tools[N].index_gated_web_access 的 400 报错），
-        # 并禁用子进程递归拉起本插件自身 MCP 服务。
+        # 并禁用子进程递归拉起本插件自身 MCP 服务；在 Windows 无窗口后台子进程下固定使用
+        # windows.sandbox="unelevated"，避免本机配置为 elevated 时 codex-windows-sandbox-setup.exe
+        # 因无法交互提权报错 orchestrator_helper_exit_nonzero (exit -1)。
         common_overrides = [
             "-c",
             f'model_reasoning_effort="{routing.effort.value}"',
@@ -177,6 +179,8 @@ class DispatchService:
             "-c",
             "mcp_servers.codex-harness.enabled=false",
         ]
+        if os.name == "nt":
+            common_overrides.extend(["-c", 'windows.sandbox="unelevated"'])
         if resume_thread_id:
             return [
                 codex_bin,
@@ -595,7 +599,14 @@ class DispatchService:
                 self._dispatch_repo.append_event_line(record.run_id, notice_event)
                 self._dispatch_repo.save(record)
 
-                inherited_prompt = self._build_inherited_context_block(resume_thread_id) + record.compiled_prompt
+                inherited_block = self._build_inherited_context_block(resume_thread_id).strip()
+                # 将上下文交接块插入 Handoff 段之前（而非 Prompt 首行），避免污染会话首行标题
+                handoff_marker = "\n## Handoff Output"
+                if handoff_marker in record.compiled_prompt:
+                    head, tail = record.compiled_prompt.split(handoff_marker, 1)
+                    inherited_prompt = f"{head.rstrip()}\n\n{inherited_block}\n{handoff_marker}{tail}"
+                else:
+                    inherited_prompt = f"{record.compiled_prompt.rstrip()}\n\n{inherited_block}\n"
                 fresh_cmd = self._build_codex_command(
                     codex_bin=codex_bin,
                     workspace=workspace,

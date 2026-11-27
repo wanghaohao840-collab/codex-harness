@@ -158,13 +158,33 @@ def _clean_prompt_text(raw_text: str) -> str:
     return text
 
 
+_SKIP_TITLE_PREFIXES = (
+    "inherited context (forked because",
+    "antigravity -> codex explicit dispatch",
+    "harness role:",
+    "sandbox:",
+    "workspace:",
+    "bound task packet:",
+)
+
+
 def _make_title_from_prompt(prompt: str, fallback: str) -> str:
-    """从首条有效提示词生成左侧列表标题，清除行尾多余的 Markdown 硬换行反斜杠。"""
+    """从首条有效提示词生成左侧列表标题，优先提取显式派单 Title 并过滤协议头与尾反斜杠。"""
     cleaned = _clean_prompt_text(prompt)
+    # 优先提取显式 Harness 派单信封中的真实 Title 字段
+    title_match = re.search(r"(?m)^Title:\s*(.+)$", cleaned)
+    if title_match:
+        explicit_title = title_match.group(1).strip().rstrip("\\").strip()
+        if explicit_title and not explicit_title.lower().startswith(_SKIP_TITLE_PREFIXES):
+            return explicit_title[:_MAX_PROMPT_TITLE] + ("..." if len(explicit_title) > _MAX_PROMPT_TITLE else "")
+
     for raw_line in cleaned.splitlines():
         line = raw_line.strip().lstrip("#").strip().rstrip("\\").strip()
-        if line and not line.startswith("```") and not line.startswith("来自 ") and not line.startswith("<"):
-            return line[:_MAX_PROMPT_TITLE] + ("..." if len(line) > _MAX_PROMPT_TITLE else "")
+        if not line:
+            continue
+        if line.startswith(("```", "来自 ", "<")) or line.lower().startswith(_SKIP_TITLE_PREFIXES):
+            continue
+        return line[:_MAX_PROMPT_TITLE] + ("..." if len(line) > _MAX_PROMPT_TITLE else "")
     return fallback
 
 

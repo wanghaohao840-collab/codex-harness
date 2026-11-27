@@ -339,8 +339,14 @@ _BASELINE_CRITERIA: tuple[str, ...] = (
 
 
 def strip_followup_prefix(title: str) -> str:
-    """移除重复叠加的 '续轮派单：' 前缀，保持标题简洁。"""
-    return _FOLLOWUP_PREFIX_RE.sub("", title.strip()).strip()
+    """移除重复叠加的 '续轮派单：' 前缀并过滤误入的内部交接模板标题。"""
+    cleaned = _FOLLOWUP_PREFIX_RE.sub("", title.strip()).strip()
+    lower = cleaned.lower()
+    if lower.startswith("inherited context (forked because") or lower.startswith(
+        "antigravity -> codex explicit dispatch"
+    ):
+        return ""
+    return cleaned
 
 
 def _extract_doc_title(text: str, fallback: str) -> str:
@@ -718,15 +724,23 @@ class SpecInferenceService:
         verify_cmds.append("git diff --check")
 
         # 9. 拼装结构化「目标与可验证完成条件」正文
-        suggested_title = clean_title or "按方案执行工程实现与回归验收"
+        is_readonly_review = sug_task_type == TaskType.REVIEW_CONCURRENCY
+        suggested_title = clean_title or (
+            "执行独立只读并发与一致性审查" if is_readonly_review else "按方案执行工程实现与回归验收"
+        )
         objective_lines: list[str] = []
         if req.objective_hint.strip():
             objective_lines.append(req.objective_hint.strip())
         else:
             plan_ref = f"依据方案 `{matched_plan_docs[0]}`，" if matched_plan_docs else ""
-            objective_lines.append(
-                f"{plan_ref}围绕「{suggested_title}」完成受控实现、边界加固与端到端可观测验收。"
-            )
+            if is_readonly_review:
+                objective_lines.append(
+                    f"{plan_ref}围绕「{suggested_title}」执行独立只读并发与一致性审查，逐项核查租约竞态、重复副作用、跨存储一致性与回退安全（只读分析，不修改代码）。"
+                )
+            else:
+                objective_lines.append(
+                    f"{plan_ref}围绕「{suggested_title}」完成受控实现、边界加固与端到端可观测验收。"
+                )
             if session_context_summary:
                 objective_lines.append(session_context_summary)
 
