@@ -6,7 +6,6 @@ import json
 import logging
 import os
 import shutil
-import subprocess
 import threading
 import time
 import uuid
@@ -29,7 +28,10 @@ from codex_harness.schema.contracts import (
     RoutingDecision,
     RoutingRequest,
     SpecInferenceRequest,
+    SpecInferenceResult,
+    TaskPacketInfo,
 )
+from codex_harness.service.dispatch_process import DispatchProcess
 from codex_harness.service.routing_service import RoutingService
 from codex_harness.service.scope_service import ScopeService
 from codex_harness.service.spec_inference_service import SpecInferenceService, strip_followup_prefix
@@ -89,9 +91,6 @@ class DispatchService:
         self._scope_service = scope_service
         self._spec_inference_service = spec_inference_service
         self._session_repo = session_repo
-        self._lock = threading.RLock()
-        self._active_procs: dict[str, subprocess.Popen[str]] = {}
-        self._cancelled_runs: set[str] = set()
 
     def compile_dispatch_prompt(
         self,
@@ -227,46 +226,67 @@ class DispatchService:
                 pass
         return env
 
-    def dispatch(self, req: DispatchRequest) -> DispatchResponse:
-        """执行前置门禁校验、持久化派单记录，并在非 dry_run 模式下后台拉起 Codex。"""
-        workspace = Path(req.workspace).resolve() if req.workspace else self._default_workspace
+    def _dispatch_context(self, req: DispatchRequest) -> tuple[Path, DispatchRoundRecord | None]:
+        previous = self._dispatch_repo.get(req.resume_run_id) if req.resume_run_id else None
+        if req.resume_run_id and previous is None:
+            raise ValueError(f"Previous run not found: {req.resume_run_id!r}")
+        if req.resume_codex_thread_id:
+            if previous is not None and previous.codex_thread_id != req.resume_codex_thread_id:
+                raise ValueError("The requested Codex thread does not match the previous run")
+            if previous is None:
+                # Desktop callers can resume by thread alone. Use the latest round
+                # of that thread so its packet and workspace remain in effect.
+                previous = next(
+                    (run for run in self._dispatch_repo.list_all()
+                     if run.codex_thread_id == req.resume_codex_thread_id),
+                    None,
+                )
+        workspace_path = req.workspace or (previous.workspace if previous else None)
+        workspace = Path(workspace_path).resolve() if workspace_path else self._default_workspace
         if not workspace.exists() or not workspace.is_dir():
             raise ValueError(f"Workspace does not exist: {workspace}")
+        return workspace, previous
 
+    def _resolve_spec(
+        self, req: DispatchRequest, workspace: Path, previous: DispatchRoundRecord | None,
+    ) -> tuple[SpecInferenceResult, TaskPacketInfo | None, list[str]]:
         preflight_warnings: list[str] = []
-        allowed_raw = list(req.allowed_files)
+        requested_files = req.allowed_files
         forbidden_raw = list(req.forbidden_paths)
         acceptance_list = list(req.acceptance_criteria)
         verify_cmds = list(req.verification_commands)
         objective_text = req.objective.strip()
-        clean_title = strip_followup_prefix(req.title) or req.title.strip()
-        packet_id: str | None = None
-        packet_rel_path: str | None = None
+        clean_title = strip_followup_prefix(req.title)
+        packet = None
+        packet_path = req.packet_path
+        if previous is not None and previous.packet_id is not None:
+            if workspace != Path(previous.workspace).resolve() or not previous.packet_path:
+                raise ValueError("A task packet follow-up must use its original workspace and task packet")
+            packet_path = packet_path or previous.packet_path
+            if requested_files is None:
+                requested_files = previous.allowed_files
 
-        # 1. 若绑定了任务包，执行依赖就绪门禁并补全白名单与验收命令
-        if req.packet_path:
+        if packet_path:
             packet_repo = PacketRepository(workspace)
-            packet = packet_repo.find_packet(req.packet_path)
+            packet = packet_repo.find_packet(packet_path)
             if packet is None:
-                raise ValueError(f"Task packet not found: {req.packet_path!r}")
-            packet_id = packet.packet_id
-            packet_rel_path = packet.relative_path
+                raise ValueError(f"Task packet not found: {packet_path!r}")
+            if previous is not None and previous.packet_id is not None and (
+                packet.packet_id != previous.packet_id or packet.relative_path != previous.packet_path
+            ):
+                raise ValueError("A task packet follow-up cannot change its bound task packet")
             if packet.unmet_dependencies:
                 raise ValueError(
                     f"Task packet {packet.packet_id} has unmet dependencies: {', '.join(packet.unmet_dependencies)}"
                 )
             if packet.status == "draft":
                 preflight_warnings.append(f"任务包 {packet.packet_id} 当前状态为 draft，请确认已完成 REVIEW.md 就绪门禁。")
-            if not allowed_raw and packet.allowed_files:
-                allowed_raw = list(packet.allowed_files)
             if not verify_cmds and packet.verification_commands:
                 verify_cmds = list(packet.verification_commands)
 
-        # 1b. 若开启自动推导且存在未手填的目标/白名单/验收条件/命令，按方案与行业标准自动补全
-        needs_infer = req.auto_infer and (
-            not objective_text or not allowed_raw or not verify_cmds or not acceptance_list
-        )
-        if needs_infer and self._spec_inference_service is not None:
+        # 风险路由独立于规格补全，即使目标与验收已填写，也应推导未指定的风险。
+        inferred = None
+        if req.auto_infer and self._spec_inference_service is not None:
             inferred = self._spec_inference_service.infer(
                 SpecInferenceRequest(
                     title=clean_title,
@@ -274,87 +294,137 @@ class DispatchService:
                     workspace=str(workspace),
                     task_type=req.task_type,
                     plan_doc_path=req.plan_doc_path,
-                    packet_path=req.packet_path,
+                    packet_path=packet.relative_path if packet is not None else None,
                     resume_run_id=req.resume_run_id,
                     resume_codex_thread_id=req.resume_codex_thread_id,
                     involves_ownership_check=req.involves_ownership_check,
                     involves_concurrency_or_lease=req.involves_concurrency_or_lease,
                     involves_cross_store_or_rollback=req.involves_cross_store_or_rollback,
                     is_complex=req.is_complex,
-                )
+                    model_override=req.model_override,
+                    effort_override=req.effort_override,
+                    sandbox_override=req.sandbox_override,
+                    allowed_files=requested_files,
+                ),
+                packet=packet,
             )
             if not objective_text:
                 objective_text = inferred.objective
             if not acceptance_list:
                 acceptance_list = list(inferred.acceptance_criteria)
-            if not allowed_raw:
-                allowed_raw = list(inferred.allowed_files)
             if not forbidden_raw:
                 forbidden_raw = list(inferred.forbidden_paths)
             if not verify_cmds:
                 verify_cmds = list(inferred.verification_commands)
-            preflight_warnings.append(f"已按方案与行业功能模块标准自动补全规格：{inferred.rationale}")
+            preflight_warnings.append(f"已按方案与行业功能模块标准推导派单规格：{inferred.rationale}")
 
-        if not objective_text:
-            raise ValueError("缺少派单目标（objective），请填写目标描述或启用 auto_infer 自动推导。")
-
-        # 2. 路径边界合法性校验
-        allowed_files = self._scope_service.validate_allowed_files(workspace, allowed_raw)
+        if packet is not None:
+            allowed_files = (
+                inferred.allowed_files
+                if inferred is not None
+                else self._scope_service.constrain_packet_allowed_files(workspace, packet.allowed_files, requested_files)
+            )
+        else:
+            if requested_files is None:
+                requested_files = inferred.allowed_files if inferred is not None else []
+            allowed_files = self._scope_service.validate_allowed_files(workspace, requested_files)
         forbidden_paths = self._scope_service.validate_forbidden_paths(workspace, forbidden_raw)
+        empty_packet_scope = packet is not None and not allowed_files
+        if empty_packet_scope:
+            preflight_warnings.append("任务包的有效改动范围为空，本轮使用只读沙箱。")
 
-        effective_req = req.model_copy(
-            update={
-                "title": clean_title,
-                "objective": objective_text,
-                "acceptance_criteria": acceptance_list,
-            }
-        )
-
-        # 3. 模型与风险路由
-        routing = self._routing_service.resolve(
+        routing = inferred.routing_preview if inferred is not None else self._routing_service.resolve(
             RoutingRequest(
-                task_type=req.task_type,
-                involves_ownership_check=req.involves_ownership_check,
-                involves_concurrency_or_lease=req.involves_concurrency_or_lease,
-                involves_cross_store_or_rollback=req.involves_cross_store_or_rollback,
-                is_complex=req.is_complex,
+                task_type=req.task_type or TaskType.IMPLEMENT_GENERAL,
+                involves_ownership_check=bool(req.involves_ownership_check),
+                involves_concurrency_or_lease=bool(req.involves_concurrency_or_lease),
+                involves_cross_store_or_rollback=bool(req.involves_cross_store_or_rollback),
+                is_complex=bool(req.is_complex),
                 model_override=req.model_override,
                 effort_override=req.effort_override,
-                sandbox_override=req.sandbox_override,
+                sandbox_override=SandboxMode.READ_ONLY if empty_packet_scope else req.sandbox_override,
             )
         )
         if routing.fallback_note:
             preflight_warnings.append(routing.fallback_note)
-        if routing.requires_astra_review and req.task_type != TaskType.REVIEW_CONCURRENCY:
+        if routing.requires_astra_review and routing.task_type != TaskType.REVIEW_CONCURRENCY:
             preflight_warnings.append("本任务命中高风险一致性/并发条件，实施完成后需触发 GPT-6.2 Astra High 独立审查。")
 
-        # 4. 计算会话 ID 与轮次
+        if not clean_title:
+            if inferred is not None:
+                clean_title = inferred.suggested_title
+            elif packet is not None:
+                clean_title = packet.title
+            elif previous is not None:
+                clean_title = previous.title
+            else:
+                clean_title = req.plan_doc_path or "按方案执行工程实现与回归验收"
+
+        spec = SpecInferenceResult(
+            suggested_title=clean_title,
+            suggested_task_type=routing.task_type,
+            suggested_involves_ownership_check=inferred.suggested_involves_ownership_check if inferred else bool(req.involves_ownership_check),
+            suggested_involves_concurrency_or_lease=inferred.suggested_involves_concurrency_or_lease if inferred else bool(req.involves_concurrency_or_lease),
+            suggested_involves_cross_store_or_rollback=inferred.suggested_involves_cross_store_or_rollback if inferred else bool(req.involves_cross_store_or_rollback),
+            suggested_is_complex=inferred.suggested_is_complex if inferred else bool(req.is_complex),
+            objective=objective_text,
+            acceptance_criteria=acceptance_list,
+            allowed_files=allowed_files,
+            forbidden_paths=forbidden_paths,
+            verification_commands=verify_cmds,
+            matched_domains=inferred.matched_domains if inferred else [],
+            matched_plan_docs=inferred.matched_plan_docs if inferred else [],
+            industry_standards_applied=inferred.industry_standards_applied if inferred else [],
+            rationale=inferred.rationale if inferred else "",
+            routing_preview=routing,
+        )
+        return spec, packet, preflight_warnings
+
+    def preview_spec(self, req: DispatchRequest) -> SpecInferenceResult:
+        """Resolve the same effective specification used by dry runs and execution."""
+        workspace, previous = self._dispatch_context(req)
+        spec, _, _ = self._resolve_spec(req, workspace, previous)
+        return spec
+
+    def dispatch(self, req: DispatchRequest) -> DispatchResponse:
+        """执行前置门禁校验、持久化派单记录，并在非 dry_run 模式下后台拉起 Codex。"""
+        if not any((strip_followup_prefix(req.title), req.plan_doc_path, req.packet_path, req.resume_run_id, req.resume_codex_thread_id)):
+            raise ValueError("请至少填写派单标题或选择一份仓库方案文档。")
+        workspace, previous = self._dispatch_context(req)
+        spec, packet, preflight_warnings = self._resolve_spec(req, workspace, previous)
+        if not spec.objective:
+            raise ValueError("缺少派单目标（objective），请填写目标描述或启用 auto_infer 自动推导。")
+
+        effective_req = req.model_copy(update={
+            "title": spec.suggested_title,
+            "objective": spec.objective,
+            "acceptance_criteria": spec.acceptance_criteria,
+        })
+        routing = spec.routing_preview
         session_id = f"harness-{uuid.uuid4().hex[:12]}"
         round_number = 1
         resume_thread_id = req.resume_codex_thread_id
         inherited_parent_thread_id: str | None = None
-        if req.resume_run_id:
-            prev = self._dispatch_repo.get(req.resume_run_id)
-            if prev is None:
-                raise ValueError(f"Previous run not found: {req.resume_run_id!r}")
-            session_id = prev.session_id
+        if previous is not None:
+            session_id = previous.session_id
             existing_rounds = self._dispatch_repo.list_by_session(session_id)
-            round_number = (existing_rounds[-1].round_number + 1) if existing_rounds else (prev.round_number + 1)
-            inherited_parent_thread_id = prev.parent_thread_id or next(
+            round_number = (existing_rounds[-1].round_number + 1) if existing_rounds else (previous.round_number + 1)
+            inherited_parent_thread_id = previous.parent_thread_id or next(
                 (r.parent_thread_id for r in reversed(existing_rounds) if r.parent_thread_id),
                 None,
             )
             if not resume_thread_id:
-                resume_thread_id = prev.codex_thread_id
+                resume_thread_id = previous.codex_thread_id
 
+        packet_path = packet.relative_path if packet is not None else req.plan_doc_path
         compiled_prompt = self.compile_dispatch_prompt(
             req=effective_req,
             routing=routing,
             workspace=workspace,
-            allowed_files=allowed_files,
-            forbidden_paths=forbidden_paths,
-            verification_commands=verify_cmds,
-            packet_rel_path=packet_rel_path or req.plan_doc_path,
+            allowed_files=spec.allowed_files,
+            forbidden_paths=spec.forbidden_paths,
+            verification_commands=spec.verification_commands,
+            packet_rel_path=packet_path,
         )
 
         codex_bin = resolve_codex_executable()
@@ -388,18 +458,18 @@ class DispatchService:
             run_id=run_id,
             session_id=session_id,
             round_number=round_number,
-            title=clean_title,
+            title=spec.suggested_title,
             workspace=str(workspace),
             project_name=derive_project_name(str(workspace)),
             source_agent="Antigravity",
             source_model=req.source_model,
             routing=routing,
-            packet_id=packet_id,
-            packet_path=packet_rel_path or req.plan_doc_path,
-            allowed_files=allowed_files,
-            forbidden_paths=forbidden_paths,
-            acceptance_criteria=acceptance_list,
-            verification_commands=verify_cmds,
+            packet_id=packet.packet_id if packet is not None else None,
+            packet_path=packet_path,
+            allowed_files=spec.allowed_files,
+            forbidden_paths=spec.forbidden_paths,
+            acceptance_criteria=spec.acceptance_criteria,
+            verification_commands=spec.verification_commands,
             compiled_prompt=compiled_prompt,
             status=DispatchStatus.RUNNING,
             codex_thread_id=resume_thread_id,
@@ -476,59 +546,101 @@ class DispatchService:
         workspace: Path,
         events_path: Path,
         start_mono: float,
-    ) -> tuple[int, list[str]]:
+    ) -> tuple[int | None, list[str], bool]:
         """执行单次 codex exec 子进程调用并流式落盘 stdout 事件。"""
+        if self._dispatch_repo.cancellation_requested(record.run_id):
+            return None, [], True
+
         # 使用滑动尾部窗口保留最新 stderr，防止早期诊断日志淹没末尾核心错误（如 thread-store conflict）
         stderr_tail: deque[str] = deque(maxlen=120)
-        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(workspace),
-            env=self._build_child_env(workspace),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            creationflags=creation_flags,
-        )
-        with self._lock:
-            self._active_procs[record.run_id] = proc
+        process_tree = DispatchProcess(cmd, workspace, self._build_child_env(workspace))
+        proc = process_tree.process
         record.pid = proc.pid
-        self._dispatch_repo.save(record)
+        stdout_received = threading.Event()
+        stdout_error: list[OSError] = []
+        output_lock = threading.Lock()
+        accept_output = True
 
-        if proc.stdin is not None:
-            try:
-                proc.stdin.write(prompt_text)
-                proc.stdin.close()
-            except OSError as exc:
-                LOGGER.warning("Failed writing prompt to stdin for %s: %s", record.run_id, exc)
+        def write_prompt() -> None:
+            if proc.stdin is not None:
+                try:
+                    with proc.stdin:
+                        proc.stdin.write(prompt_text)
+                except OSError as exc:
+                    LOGGER.warning("Failed writing prompt to stdin for %s: %s", record.run_id, exc)
+
+        def drain_stdout() -> None:
+            if proc.stdout is not None:
+                try:
+                    with proc.stdout:
+                        for line in proc.stdout:
+                            with output_lock:
+                                if not accept_output:
+                                    return
+                                self._dispatch_repo.append_event_line(record.run_id, line)
+                            stdout_received.set()
+                except OSError as exc:
+                    stdout_error.append(exc)
 
         def drain_stderr() -> None:
-            if proc.stderr is None:
-                return
-            for line in proc.stderr:
-                clean = line.rstrip("\r\n")
-                if clean:
-                    stderr_tail.append(clean)
+            if proc.stderr is not None:
+                with proc.stderr:
+                    for line in proc.stderr:
+                        clean = line.rstrip("\r\n")
+                        if clean:
+                            with output_lock:
+                                if not accept_output:
+                                    return
+                                stderr_tail.append(clean)
 
-        stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
-        stderr_thread.start()
+        io_threads = [
+            threading.Thread(target=target, daemon=True)
+            for target in (drain_stdout, drain_stderr, write_prompt)
+        ]
+        started_threads: list[threading.Thread] = []
+        tree_exited = False
+        cancelled = False
+        try:
+            self._dispatch_repo.save(record)
+            for thread in io_threads:
+                thread.start()
+                started_threads.append(thread)
 
-        last_sync = 0.0
-        if proc.stdout is not None:
-            for raw_line in proc.stdout:
-                self._dispatch_repo.append_event_line(record.run_id, raw_line)
+            # Wait independently of pipe I/O so quiet or busy children can both be cancelled.
+            last_sync = 0.0
+            while process_tree.is_active():
+                if self._dispatch_repo.cancellation_requested(record.run_id):
+                    cancelled = process_tree.stop()
+                    break
+                if stdout_error:
+                    raise stdout_error[0]
                 now_mono = time.monotonic()
-                if now_mono - last_sync >= 0.8:
+                if stdout_received.is_set() and now_mono - last_sync >= 0.8:
+                    stdout_received.clear()
                     self._sync_progress_from_events(record, events_path, start_mono)
                     last_sync = now_mono
+                time.sleep(0.2)
+            tree_exited = True
+        finally:
+            try:
+                if not tree_exited:
+                    process_tree.stop()
+                process_tree.wait()
+            finally:
+                process_tree.close()
+                if not tree_exited:
+                    with output_lock:
+                        accept_output = False
+                for thread in started_threads:
+                    thread.join(timeout=None if tree_exited else 1.0)
+                streams = (proc.stdout, proc.stderr, proc.stdin)
+                for stream in streams[len(started_threads):]:
+                    if stream is not None:
+                        stream.close()
 
-        exit_code = proc.wait()
-        stderr_thread.join(timeout=3.0)
-        return exit_code, list(stderr_tail)
+        if stdout_error and not cancelled:
+            raise stdout_error[0]
+        return proc.returncode, list(stderr_tail), cancelled
 
     def _run_codex_process(
         self,
@@ -543,7 +655,7 @@ class DispatchService:
         events_path = self._dispatch_repo.events_path(record.run_id)
 
         try:
-            exit_code, stderr_lines = self._execute_single_attempt(
+            exit_code, stderr_lines, was_cancelled = self._execute_single_attempt(
                 record=record,
                 cmd=cmd,
                 prompt_text=record.compiled_prompt,
@@ -553,9 +665,6 @@ class DispatchService:
             )
             self._sync_progress_from_events(record, events_path, start_mono)
 
-            with self._lock:
-                was_cancelled = record.run_id in self._cancelled_runs
-
             combined_err = "\n".join([*stderr_lines, record.error_message or ""])
             if (
                 not was_cancelled
@@ -563,107 +672,129 @@ class DispatchService:
                 and resume_thread_id
                 and self._is_thread_writer_conflict(combined_err)
             ):
-                LOGGER.info(
-                    "Thread %s locked by active writer; forking fresh codex exec with inherited context for %s",
-                    resume_thread_id,
-                    record.run_id,
-                )
-                # 清空被锁拒绝的旧事件与错误态，保留父线程归属并注入上下文交接摘要
-                try:
-                    if events_path.exists():
-                        events_path.unlink()
-                except OSError:
-                    pass
-                record.parent_thread_id = resume_thread_id
-                record.fallback_from_locked_thread = resume_thread_id
-                record.codex_thread_id = None
-                record.error_message = None
-                record.command_count = 0
-                record.changed_files = []
-                record.file_count = 0
-
-                notice_event = json.dumps(
-                    {
-                        "type": "item.completed",
-                        "item": {
-                            "id": "harness-fork-note",
-                            "type": "reasoning",
-                            "text": (
-                                f"原 Codex 线程 {resume_thread_id[:12]} 正在被 Codex Desktop 占用写入锁，"
-                                "已自动继承该会话上下文并新开独立线程继续执行。"
-                            ),
-                        },
-                    },
-                    ensure_ascii=False,
-                )
-                self._dispatch_repo.append_event_line(record.run_id, notice_event)
-                self._dispatch_repo.save(record)
-
-                inherited_block = self._build_inherited_context_block(resume_thread_id).strip()
-                # 将上下文交接块插入 Handoff 段之前（而非 Prompt 首行），避免污染会话首行标题
-                handoff_marker = "\n## Handoff Output"
-                if handoff_marker in record.compiled_prompt:
-                    head, tail = record.compiled_prompt.split(handoff_marker, 1)
-                    inherited_prompt = f"{head.rstrip()}\n\n{inherited_block}\n{handoff_marker}{tail}"
+                if self._dispatch_repo.cancellation_requested(record.run_id):
+                    was_cancelled = True
                 else:
-                    inherited_prompt = f"{record.compiled_prompt.rstrip()}\n\n{inherited_block}\n"
-                fresh_cmd = self._build_codex_command(
-                    codex_bin=codex_bin,
-                    workspace=workspace,
-                    routing=record.routing,
-                    resume_thread_id=None,
-                )
-                exit_code, stderr_lines = self._execute_single_attempt(
-                    record=record,
-                    cmd=fresh_cmd,
-                    prompt_text=inherited_prompt,
-                    workspace=workspace,
-                    events_path=events_path,
-                    start_mono=start_mono,
-                )
-                self._sync_progress_from_events(record, events_path, start_mono)
+                    exit_code, stderr_lines, was_cancelled = self._retry_locked_thread(
+                        record, codex_bin, workspace, resume_thread_id, events_path, start_mono
+                    )
+                    self._sync_progress_from_events(record, events_path, start_mono)
 
             record.exit_code = exit_code
-            record.completed_at = _utc_now_iso()
-            record.duration_ms = int((time.monotonic() - start_mono) * 1000)
-
-            with self._lock:
-                was_cancelled = record.run_id in self._cancelled_runs
-                self._active_procs.pop(record.run_id, None)
-                self._cancelled_runs.discard(record.run_id)
-
-            if was_cancelled:
-                record.status = DispatchStatus.CANCELLED
-                record.error_message = record.error_message or "已由用户或协调器主动中止。"
-            elif exit_code == 0 and not record.error_message:
-                record.status = DispatchStatus.COMPLETED
-            else:
-                record.status = DispatchStatus.FAILED
-                if not record.error_message and stderr_lines:
-                    record.error_message = "\n".join(stderr_lines[-8:])
-
-            # 合并事件流中的改动文件与派单前后新增的 Git 脏文件，执行范围门禁审计
-            after_dirty = self._scope_service.list_git_dirty_files(workspace)
-            baseline_set = set(record.baseline_dirty_files)
-            newly_dirty = [path for path in after_dirty if path not in baseline_set]
-            observed_files = list(dict.fromkeys([*record.changed_files, *newly_dirty]))
-            record.changed_files = observed_files
-            record.file_count = len(observed_files)
-            record.scope_audit = self._scope_service.audit_scope(
-                workspace=workspace,
-                allowed_files=record.allowed_files,
-                forbidden_paths=record.forbidden_paths,
-                observed_files=observed_files,
-                read_only_expected=record.routing.sandbox == SandboxMode.READ_ONLY,
-            )
-            self._dispatch_repo.save(record)
+            self._finish_run(record, workspace, start_mono, was_cancelled, stderr_lines)
         except OSError as exc:
-            LOGGER.error("Codex dispatch %s failed to spawn: %s", record.run_id, exc)
+            LOGGER.error("Codex dispatch %s failed: %s", record.run_id, exc)
             record.status = DispatchStatus.FAILED
             record.completed_at = _utc_now_iso()
             record.duration_ms = int((time.monotonic() - start_mono) * 1000)
             record.error_message = str(exc)
             self._dispatch_repo.save(record)
+
+    def _retry_locked_thread(
+        self,
+        record: DispatchRoundRecord,
+        codex_bin: str,
+        workspace: Path,
+        resume_thread_id: str,
+        events_path: Path,
+        start_mono: float,
+    ) -> tuple[int | None, list[str], bool]:
+        LOGGER.info(
+            "Thread %s locked by active writer; forking fresh codex exec with inherited context for %s",
+            resume_thread_id,
+            record.run_id,
+        )
+        # 清空被锁拒绝的旧事件与错误态，保留父线程归属并注入上下文交接摘要
+        try:
+            if events_path.exists():
+                events_path.unlink()
+        except OSError:
+            pass
+        record.parent_thread_id = resume_thread_id
+        record.fallback_from_locked_thread = resume_thread_id
+        record.codex_thread_id = None
+        record.error_message = None
+        record.command_count = 0
+        record.changed_files = []
+        record.file_count = 0
+
+        notice_event = json.dumps(
+            {
+                "type": "item.completed",
+                "item": {
+                    "id": "harness-fork-note",
+                    "type": "reasoning",
+                    "text": (
+                        f"原 Codex 线程 {resume_thread_id[:12]} 正在被 Codex Desktop 占用写入锁，"
+                        "已自动继承该会话上下文并新开独立线程继续执行。"
+                    ),
+                },
+            },
+            ensure_ascii=False,
+        )
+        self._dispatch_repo.append_event_line(record.run_id, notice_event)
+        self._dispatch_repo.save(record)
+
+        inherited_block = self._build_inherited_context_block(resume_thread_id).strip()
+        # 将上下文交接块插入 Handoff 段之前（而非 Prompt 首行），避免污染会话首行标题
+        handoff_marker = "\n## Handoff Output"
+        if handoff_marker in record.compiled_prompt:
+            head, tail = record.compiled_prompt.split(handoff_marker, 1)
+            inherited_prompt = f"{head.rstrip()}\n\n{inherited_block}\n{handoff_marker}{tail}"
+        else:
+            inherited_prompt = f"{record.compiled_prompt.rstrip()}\n\n{inherited_block}\n"
+        fresh_cmd = self._build_codex_command(
+            codex_bin=codex_bin,
+            workspace=workspace,
+            routing=record.routing,
+            resume_thread_id=None,
+        )
+        return self._execute_single_attempt(
+            record=record,
+            cmd=fresh_cmd,
+            prompt_text=inherited_prompt,
+            workspace=workspace,
+            events_path=events_path,
+            start_mono=start_mono,
+        )
+
+    def _finish_run(
+        self,
+        record: DispatchRoundRecord,
+        workspace: Path,
+        start_mono: float,
+        was_cancelled: bool,
+        stderr_lines: list[str],
+    ) -> None:
+        record.completed_at = _utc_now_iso()
+        record.duration_ms = int((time.monotonic() - start_mono) * 1000)
+
+        if was_cancelled:
+            record.status = DispatchStatus.CANCELLED
+            record.error_message = record.error_message or "已由用户或协调器主动中止。"
+        elif record.exit_code == 0 and not record.error_message:
+            record.status = DispatchStatus.COMPLETED
+        else:
+            record.status = DispatchStatus.FAILED
+            if not record.error_message and stderr_lines:
+                record.error_message = "\n".join(stderr_lines[-8:])
+
+        # 合并事件流中的改动文件与派单前后新增的 Git 脏文件，执行范围门禁审计
+        after_dirty = self._scope_service.list_git_dirty_files(workspace)
+        baseline_set = set(record.baseline_dirty_files)
+        newly_dirty = [path for path in after_dirty if path not in baseline_set]
+        observed_files = list(dict.fromkeys([*record.changed_files, *newly_dirty]))
+        record.changed_files = observed_files
+        record.file_count = len(observed_files)
+        record.scope_audit = self._scope_service.audit_scope(
+            workspace=workspace,
+            allowed_files=record.allowed_files,
+            forbidden_paths=record.forbidden_paths,
+            observed_files=observed_files,
+            read_only_expected=record.routing.sandbox == SandboxMode.READ_ONLY,
+            packet_scope=record.packet_id is not None,
+        )
+        self._dispatch_repo.save(record)
 
     def _sync_progress_from_events(
         self,
@@ -686,24 +817,5 @@ class DispatchService:
         self._dispatch_repo.save(record)
 
     def cancel(self, run_id: str) -> DispatchRoundRecord | None:
-        """安全中止仍在运行中的派单子进程。"""
-        record = self._dispatch_repo.get(run_id)
-        if record is None:
-            return None
-        with self._lock:
-            proc = self._active_procs.get(run_id)
-            if proc is not None and proc.poll() is None:
-                self._cancelled_runs.add(run_id)
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=4.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                except OSError as exc:
-                    LOGGER.warning("Error terminating process for %s: %s", run_id, exc)
-            elif record.status == DispatchStatus.RUNNING:
-                record.status = DispatchStatus.CANCELLED
-                record.completed_at = _utc_now_iso()
-                record.error_message = "进程未在当前服务实例中运行，已标记为中止。"
-                self._dispatch_repo.save(record)
-        return self._dispatch_repo.get(run_id)
+        """提交取消请求，由持有子进程句柄的派单线程确认退出。"""
+        return self._dispatch_repo.request_cancel(run_id)

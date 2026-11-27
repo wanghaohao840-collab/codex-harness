@@ -55,7 +55,7 @@ def install_plugin(
             shutil.copy2(doc_path, dest / "README.md")
             break
 
-    launcher_code = f'''"""Antigravity Codex Harness 插件启动器（由 install_plugin.py 生成）。"""
+    launcher_code = f'''"""Antigravity Codex Harness 插件启动器。"""
 
 from __future__ import annotations
 

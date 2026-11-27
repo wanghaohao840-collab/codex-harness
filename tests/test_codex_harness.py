@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -22,6 +24,7 @@ from codex_harness.repository.dispatch_repository import DispatchRepository
 from codex_harness.repository.packet_repository import PacketRepository
 from codex_harness.repository.session_repository import SessionRepository, parse_exec_events_file
 from codex_harness.schema.contracts import DispatchRequest, DispatchRoundRecord, RoutingRequest
+from codex_harness.service.dispatch_process import DispatchProcess
 from codex_harness.service.dispatch_service import DispatchService
 from codex_harness.service.monitor_service import MonitorService
 from codex_harness.service.routing_service import RoutingService
@@ -926,7 +929,7 @@ def test_dispatch_auto_forks_on_active_writer_thread_conflict(
         workspace: Path,
         events_path: Path,
         start_mono: float,
-    ) -> tuple[int, list[str]]:
+    ) -> tuple[int, list[str], bool]:
         calls.append({"cmd": list(cmd), "prompt": prompt_text})
         if len(calls) == 1:
             return (
@@ -935,6 +938,7 @@ def test_dispatch_auto_forks_on_active_writer_thread_conflict(
                     f"2026-11-27T10:27:58.512Z ERROR codex_core::session: thread-store conflict: thread {locked_id} already has an active writer",
                     f"Error: thread/resume: thread/resume failed: thread {locked_id} already has an active writer (code -32600)",
                 ],
+                False,
             )
         dispatch_repo.append_event_line(
             record.run_id,
@@ -949,7 +953,7 @@ def test_dispatch_auto_forks_on_active_writer_thread_conflict(
                 }
             ),
         )
-        return 0, []
+        return 0, [], False
 
     monkeypatch.setattr(DispatchService, "_execute_single_attempt", fake_attempt)
     resume_cmd = dispatch_svc._build_codex_command("codex.exe", ws, routing, resume_thread_id=locked_id)
@@ -1022,6 +1026,200 @@ def test_dispatch_auto_forks_on_active_writer_thread_conflict(
     assert roots[0].session_id == locked_id
     assert roots[0].child_count == 1
     assert roots[0].child_sessions[0].session_id == "harness-lock-001"
+
+
+@pytest.mark.parametrize("noisy", [False, True])
+def test_other_server_requests_cancellation_until_owner_confirms_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, noisy: bool
+) -> None:
+    data_dir = tmp_path / "data"
+    repo = DispatchRepository(data_dir)
+    owner = build_default_server(tmp_path, data_dir, session_roots=[])
+    other = build_default_server(tmp_path, data_dir, session_roots=[])
+    monkeypatch.setattr("codex_harness.service.dispatch_service.resolve_codex_executable", lambda: sys.executable)
+    child_code = (
+        "import sys,time\n"
+        f"while True:\n if {noisy!r}: print('{{}}',flush=True)\n time.sleep(.01)\n"
+    )
+    proc_command = [sys.executable, "-u", "-c", child_code]
+    monkeypatch.setattr(DispatchService, "_build_codex_command", lambda *a, **kw: proc_command)
+    signal_started = threading.Event()
+    allow_terminate = threading.Event()
+    original_stop = DispatchProcess.stop
+    observed_procs = []
+
+    def delayed_stop(process_tree):
+        observed_procs.append(process_tree.process)
+        signal_started.set()
+        allow_terminate.wait(5)
+        return original_stop(process_tree)
+
+    monkeypatch.setattr(DispatchProcess, "stop", delayed_stop)
+    launched = owner.call_tool("codex_dispatch", {
+        "title": "Synthetic cancellation test", "objective": "Exercise local cancel", "auto_infer": False,
+    })["structuredContent"]
+    run_id = launched["run_id"]
+    try:
+        _wait_for_dispatch(repo, run_id, lambda rec: rec.pid is not None)
+        response = other.call_tool("app_cancel_dispatch", {"run_id": run_id})
+        assert response["structuredContent"]["status"] == DispatchStatus.RUNNING
+        assert signal_started.wait(3)
+        assert observed_procs[0].poll() is None
+        assert other.call_tool("codex_cancel_dispatch", {"run_id": run_id})["structuredContent"]["status"] == DispatchStatus.RUNNING
+        assert repo.get(run_id).status == DispatchStatus.RUNNING
+    finally:
+        allow_terminate.set()
+        owner.call_tool("codex_cancel_dispatch", {"run_id": run_id})
+
+    terminal = _wait_for_dispatch(repo, run_id, lambda rec: rec.completed_at is not None)
+    assert terminal.status == DispatchStatus.CANCELLED
+    assert terminal.exit_code is not None
+    assert observed_procs[0].poll() == terminal.exit_code
+    assert len(observed_procs) == 1
+
+
+def _wait_for_dispatch(repo, run_id, predicate):
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        record = repo.get(run_id)
+        if record is not None and predicate(record):
+            return record
+        time.sleep(0.02)
+    pytest.fail(f"Dispatch {run_id} did not reach the expected state")
+
+
+def test_packet_scope_is_a_hard_limit_for_inference_and_dispatch(tmp_path: Path) -> None:
+    packet_dir = tmp_path / "docs" / "agent-workflow" / "task-packets" / "demo-plan"
+    packet_dir.mkdir(parents=True)
+    (tmp_path / "api" / "routes").mkdir(parents=True)
+    (tmp_path / "api" / "routes" / "documents.py").touch()
+    (tmp_path / "service" / "inside").mkdir(parents=True)
+    (tmp_path / "service" / "inside" / "edit.py").touch()
+    packet = packet_dir / "01-boundary.md"
+    packet.write_text(
+        "---\nid: demo-01\nstatus: ready\n---\n# API receipt\n\n"
+        "## Goal\nCompare `api/routes/documents.py` while changing the receipt.\n\n"
+        "## Explicit change boundary\n### Allowed files\n"
+        "- Modify: `service/inside/`\n- Test: `tests/test_receipt.py`\n",
+        encoding="utf-8",
+    )
+    server = build_default_server(tmp_path, tmp_path / "data", session_roots=[])
+    common = {"title": "Update API receipt", "packet_path": packet.relative_to(tmp_path).as_posix()}
+    inferred = server.call_tool("app_infer_dispatch_spec", common)
+    assert inferred["structuredContent"]["allowed_files"] == ["service/inside/", "tests/test_receipt.py"]
+    shrunk = server.call_tool("app_infer_dispatch_spec", {
+        **common, "allowed_files": ["service/inside/edit.py"],
+    })
+    assert shrunk["structuredContent"]["allowed_files"] == ["service/inside/edit.py"]
+    dry_request = {**common, "objective": "Update receipt", "dry_run": True}
+    for forbidden in ("api/routes/documents.py", "service/", "tests/test_receipt.py/", "tests/test_receipt.py/child", "service/in*"):
+        denied = server.call_tool("codex_dispatch", {**dry_request, "allowed_files": [forbidden]})
+        assert denied["isError"] is True, forbidden
+    dry = server.call_tool("app_create_dispatch", {
+        **dry_request, "allowed_files": ["service/inside/edit.py"],
+    })["structuredContent"]
+    assert "- `service/inside/edit.py`" in dry["compiled_prompt"]
+    assert "- `tests/test_receipt.py`" not in dry["compiled_prompt"]
+
+    reviewed = {**dry_request, "allowed_files": [], "sandbox_override": "workspace-write"}
+    dry = server.call_tool("codex_dispatch", reviewed)["structuredContent"]
+    assert dry["routing"]["sandbox"] == SandboxMode.READ_ONLY
+    assert "READ-ONLY REVIEW" in dry["compiled_prompt"]
+
+    empty = packet_dir / "02-empty.md"
+    empty.write_text(
+        "---\nid: demo-02\nstatus: ready\n---\n# API receipt\n\n"
+        "## Goal\nInspect `api/routes/documents.py`.\n",
+        encoding="utf-8",
+    )
+    empty_request = {**dry_request, "packet_path": empty.relative_to(tmp_path).as_posix()}
+    preview = server.call_tool("codex_infer_dispatch_spec", empty_request)["structuredContent"]
+    assert preview["allowed_files"] == []
+    assert preview["routing_preview"]["sandbox"] == SandboxMode.READ_ONLY
+    assert server.call_tool("codex_dispatch", empty_request)["structuredContent"]["routing"]["sandbox"] == SandboxMode.READ_ONLY
+    assert server.call_tool("codex_dispatch", {
+        **empty_request, "allowed_files": ["api/routes/documents.py"],
+    })["isError"] is True
+
+
+def test_inferred_and_explicit_risk_route_same_for_mcp_preview_and_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    server = build_default_server(tmp_path, data_dir, session_roots=[])
+    # Use a local Python child for the non-dry-run path.
+    monkeypatch.setattr("codex_harness.service.dispatch_service.resolve_codex_executable", lambda: sys.executable)
+    monkeypatch.setattr(DispatchService, "_build_codex_command", lambda *a, **kw: [sys.executable, "-c", "pass"])
+    title = "修复 Worker 租约过期后的迟到写入竞态"
+    objective = "验证跨存储一致性与回退安全"
+    complete_spec = {
+        "title": title, "objective": objective, "allowed_files": ["app/worker.py"],
+        "verification_commands": ["python -m pytest"], "acceptance_criteria": ["拒绝旧 Worker 写入"],
+    }
+    expected = server.call_tool("codex_infer_dispatch_spec", {
+        "title": title, "objective_hint": objective,
+    })["structuredContent"]
+    assert expected["suggested_task_type"] == TaskType.IMPLEMENT_TRANSACTION
+    assert expected["suggested_involves_concurrency_or_lease"] is True
+    assert expected["routing_preview"]["requires_astra_review"] is True
+    for tool_name in ("codex_dispatch", "app_create_dispatch"):
+        dry = server.call_tool(tool_name, {**complete_spec, "dry_run": True})["structuredContent"]
+        assert dry["routing"] == expected["routing_preview"]
+
+    launched = server.call_tool("codex_dispatch", complete_spec)["structuredContent"]
+    record = _wait_for_dispatch(DispatchRepository(data_dir), launched["run_id"], lambda rec: rec.completed_at)
+    assert record.routing.model_dump() == expected["routing_preview"]
+
+    overrides = {
+        "task_type": "implement_general", "involves_ownership_check": False,
+        "involves_concurrency_or_lease": False, "involves_cross_store_or_rollback": False,
+        "is_complex": False,
+    }
+    expected = server.call_tool("app_infer_dispatch_spec", {
+        "title": title, "objective_hint": objective, **overrides,
+    })["structuredContent"]
+    assert expected["suggested_involves_concurrency_or_lease"] is False
+    assert expected["routing_preview"]["effort"] == ReasoningEffort.MEDIUM
+    dry = server.call_tool("app_create_dispatch", {
+        **complete_spec, **overrides, "dry_run": True,
+    })["structuredContent"]
+    assert dry["routing"] == expected["routing_preview"]
+
+
+def test_public_inference_and_preview_preserve_followup_scope(tmp_path: Path) -> None:
+    root = tmp_path / "docs/agent-workflow/task-packets/sample"
+    root.mkdir(parents=True)
+    packet = root / "01-empty.md"
+    packet.write_text("---\nid: empty\nstatus: ready\n---\n# Review receipt\n", encoding="utf-8")
+    data = tmp_path / "data"
+    server = build_default_server(tmp_path, data, session_roots=[])
+    repo = DispatchRepository(data)
+    record = DispatchRoundRecord(
+        run_id="run-bounded", session_id="session-bounded", round_number=1,
+        title="Receipt", workspace=str(tmp_path), project_name="sample",
+        packet_id="empty", packet_path=packet.relative_to(tmp_path).as_posix(),
+        routing=RoutingService().resolve(RoutingRequest()), compiled_prompt="Receipt",
+        started_at="2026-11-26T12:00:00Z", codex_thread_id="thread-bounded",
+        status=DispatchStatus.COMPLETED,
+    )
+    repo.save(record)
+    for link in [{"resume_run_id": record.run_id}, {"resume_codex_thread_id": record.codex_thread_id}]:
+        for tool_name in ("codex_infer_dispatch_spec", "app_infer_dispatch_spec", "app_preview_dispatch"):
+            reply = server.call_tool(tool_name, {**link, "title": "Continue"})
+            assert not reply["isError"]
+            preview = reply["structuredContent"]
+            assert preview["routing_preview"]["sandbox"] == SandboxMode.READ_ONLY
+            assert preview["allowed_files"] == []
+        dry = server.call_tool("codex_dispatch", {**link, "title": "Continue", "dry_run": True})
+        assert dry["structuredContent"]["routing"] == preview["routing_preview"]
+    conflicting = {
+        "title": "Continue", "resume_run_id": record.run_id, "resume_codex_thread_id": "another-thread",
+    }
+    for tool_name in ("codex_infer_dispatch_spec", "app_preview_dispatch", "codex_dispatch"):
+        assert server.call_tool(tool_name, {**conflicting, "dry_run": True})["isError"]
+    args = {"title": "Update configuration", "allowed_files": ["service/x.py"]}
+    for tool_name in ("codex_infer_dispatch_spec", "app_preview_dispatch"):
+        assert server.call_tool(tool_name, args)["structuredContent"]["allowed_files"] == args["allowed_files"]
 
 
 def test_install_plugin_generates_valid_bundle(tmp_path: Path) -> None:

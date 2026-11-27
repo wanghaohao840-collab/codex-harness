@@ -152,7 +152,9 @@ class SessionSummary(BaseModel):
     parent_thread_id: str | None = None
     agent_nickname: str | None = None
     packet_id: str | None = None
+    packet_path: str | None = None
     run_id: str | None = None
+    cancel_requested: bool = False
     codex_thread_id: str | None = None
     command_count: int = 0
     file_count: int = 0
@@ -246,10 +248,14 @@ class SpecInferenceRequest(BaseModel):
     packet_path: str | None = None
     resume_run_id: str | None = None
     resume_codex_thread_id: str | None = None
-    involves_ownership_check: bool = False
-    involves_concurrency_or_lease: bool = False
-    involves_cross_store_or_rollback: bool = False
-    is_complex: bool = False
+    involves_ownership_check: bool | None = None
+    involves_concurrency_or_lease: bool | None = None
+    involves_cross_store_or_rollback: bool | None = None
+    is_complex: bool | None = None
+    model_override: str | None = None
+    effort_override: ReasoningEffort | None = None
+    sandbox_override: SandboxMode | None = None
+    allowed_files: list[str] | None = None
 
 
 class SpecInferenceResult(BaseModel):
@@ -276,20 +282,20 @@ class SpecInferenceResult(BaseModel):
 class DispatchRequest(BaseModel):
     """向 Codex 发起显式派单的请求契约（支持按方案与行业标准自动补全空白字段）。"""
 
-    title: str = Field(..., min_length=1, max_length=180)
+    title: str = Field(default="", max_length=180)
     objective: str = ""
     workspace: str | None = None
-    task_type: TaskType = TaskType.IMPLEMENT_GENERAL
-    involves_ownership_check: bool = False
-    involves_concurrency_or_lease: bool = False
-    involves_cross_store_or_rollback: bool = False
-    is_complex: bool = False
+    task_type: TaskType | None = None
+    involves_ownership_check: bool | None = None
+    involves_concurrency_or_lease: bool | None = None
+    involves_cross_store_or_rollback: bool | None = None
+    is_complex: bool | None = None
     model_override: str | None = None
     effort_override: ReasoningEffort | None = None
     sandbox_override: SandboxMode | None = None
     plan_doc_path: str | None = None
     packet_path: str | None = None
-    allowed_files: list[str] = Field(default_factory=list)
+    allowed_files: list[str] | None = None
     forbidden_paths: list[str] = Field(default_factory=list)
     acceptance_criteria: list[str] = Field(default_factory=list)
     verification_commands: list[str] = Field(default_factory=list)

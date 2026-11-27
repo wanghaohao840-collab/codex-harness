@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codex-harness"
-version = "1.0.0"
+version = "1.0.1"
 description = "Antigravity x Codex explicit harness framework, MCP server, and dialogue monitor UI plugin."
 readme = "README.md"
 license = { text = "MIT" }

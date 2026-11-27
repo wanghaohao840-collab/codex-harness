@@ -13,7 +13,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from codex_harness import __version__
-from codex_harness.model.entities import SandboxMode
+from codex_harness.model.entities import DispatchStatus, SandboxMode
 from codex_harness.repository.dispatch_repository import DispatchRepository
 from codex_harness.repository.packet_repository import PacketRepository
 from codex_harness.repository.session_repository import SessionRepository
@@ -173,7 +173,7 @@ class CodexHarnessMcpServer:
             {
                 "name": "codex_cancel_dispatch",
                 "title": "中止运行中的 Codex 派单",
-                "description": "安全终止指定 run_id 的后台 codex exec 子进程并将其状态标记为 cancelled。",
+                "description": "请求中止指定 run_id，由持有后台 codex exec 进程的服务确认退出后更新状态。",
                 "inputSchema": {
                     "type": "object",
                     "required": ["run_id"],
@@ -265,6 +265,13 @@ class CodexHarnessMcpServer:
                 "_meta": APP_ONLY_META,
             },
             {
+                "name": "app_preview_dispatch",
+                "title": "App 预览有效派单规格",
+                "description": "按正式派单的规则计算当前表单的目标、改动范围、验收命令和风险路由。",
+                "inputSchema": DispatchRequest.model_json_schema(),
+                "_meta": APP_ONLY_META,
+            },
+            {
                 "name": "app_cancel_dispatch",
                 "title": "App 中止派单",
                 "description": "前端面板中止正在运行的派单。",
@@ -339,7 +346,10 @@ class CodexHarnessMcpServer:
 
             if name in ("codex_infer_dispatch_spec", "app_infer_dispatch_spec"):
                 req = SpecInferenceRequest.model_validate(args)
-                spec = self._spec_inference_service.infer(req)
+                dispatch_req = DispatchRequest(
+                    **req.model_dump(exclude={"objective_hint"}), objective=req.objective_hint,
+                )
+                spec = self._dispatch_service.preview_spec(dispatch_req)
                 text = (
                     f"已推导派单规格：{spec.rationale}\n"
                     f"白名单 ({len(spec.allowed_files)}): {', '.join(spec.allowed_files[:6])}\n"
@@ -368,6 +378,11 @@ class CodexHarnessMcpServer:
                 res = self._dispatch_service.dispatch(req)
                 return self._ok(res.message, res.model_dump())
 
+            if name == "app_preview_dispatch":
+                req = DispatchRequest.model_validate(args)
+                spec = self._dispatch_service.preview_spec(req)
+                return self._ok("已计算有效派单规格。", spec.model_dump())
+
             if name == "codex_dispatch_status":
                 run_id = args.get("run_id")
                 if run_id:
@@ -392,7 +407,13 @@ class CodexHarnessMcpServer:
                 updated = self._dispatch_service.cancel(run_id)
                 if updated is None:
                     return self._err(f"未找到派单记录: {run_id}")
-                return self._ok(f"派单 {run_id} 当前状态: {updated.status.value}", updated.model_dump())
+                if updated.status in (DispatchStatus.QUEUED, DispatchStatus.RUNNING):
+                    text = f"已提交派单 {run_id} 的中止请求，正在等待执行进程确认退出。"
+                    cancel_requested = True
+                else:
+                    text = f"派单 {run_id} 当前状态: {updated.status.value}"
+                    cancel_requested = False
+                return self._ok(text, {**updated.model_dump(), "cancel_requested": cancel_requested})
 
             if name == "codex_verify_scope":
                 run_id = args.get("run_id")
@@ -411,9 +432,8 @@ class CodexHarnessMcpServer:
                         forbidden_paths=rec.forbidden_paths,
                         observed_files=observed,
                         read_only_expected=rec.routing.sandbox == SandboxMode.READ_ONLY,
+                        packet_scope=rec.packet_id is not None,
                     )
-                    rec.scope_audit = audit
-                    self._dispatch_repo.save(rec)
                     return self._ok(audit.summary, audit.model_dump())
 
                 allowed = self._scope_service.validate_allowed_files(

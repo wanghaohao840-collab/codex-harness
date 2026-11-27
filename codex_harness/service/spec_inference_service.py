@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from codex_harness.model.entities import TaskType
+from codex_harness.model.entities import SandboxMode, TaskType
 from codex_harness.repository.dispatch_repository import DispatchRepository
 from codex_harness.repository.packet_repository import PacketRepository
 from codex_harness.repository.session_repository import SessionRepository
@@ -17,6 +17,7 @@ from codex_harness.schema.contracts import (
     RoutingRequest,
     SpecInferenceRequest,
     SpecInferenceResult,
+    TaskPacketInfo,
 )
 from codex_harness.service.routing_service import RoutingService
 from codex_harness.service.scope_service import ScopeService
@@ -516,7 +517,7 @@ class SpecInferenceService:
             return f"{py_cmd} -m pytest -q{basetemp} {joined}"
         return f"{py_cmd} -m pytest -q{basetemp}"
 
-    def infer(self, req: SpecInferenceRequest) -> SpecInferenceResult:
+    def infer(self, req: SpecInferenceRequest, *, packet: TaskPacketInfo | None = None) -> SpecInferenceResult:
         """综合方案、任务包、续轮轨迹与行业完成标准，推导出完整可执行的派单规格。"""
         ws = Path(req.workspace).resolve() if req.workspace else self._workspace
         corpus_parts: list[str] = []
@@ -579,14 +580,15 @@ class SpecInferenceService:
 
         # 2. 解析显式绑定的任务包
         if req.packet_path:
-            pkt = PacketRepository(ws).find_packet(req.packet_path)
-            if pkt is not None:
-                matched_plan_docs.append(pkt.relative_path)
-                corpus_parts.append(f"{pkt.title}\n{pkt.goal_excerpt}")
-                allowed_candidates.extend(pkt.allowed_files)
-                explicit_verify_cmds.extend(pkt.verification_commands)
-                if not clean_title:
-                    clean_title = f"实现任务包 {pkt.packet_id}: {pkt.title}"
+            if packet is None:
+                packet = PacketRepository(ws).find_packet(req.packet_path)
+            if packet is None:
+                raise ValueError(f"Task packet not found: {req.packet_path!r}")
+            matched_plan_docs.append(packet.relative_path)
+            corpus_parts.append(f"{packet.title}\n{packet.goal_excerpt}")
+            explicit_verify_cmds.extend(packet.verification_commands)
+            if not clean_title:
+                clean_title = f"实现任务包 {packet.packet_id}: {packet.title}"
 
         # 3. 解析显式选择或自动命中的仓库方案文档
         plan_content = ""
@@ -639,18 +641,30 @@ class SpecInferenceService:
         selected_profiles = [prof for _, prof in scored_profiles[:3]]
 
         # 5. 推导风险标记与任务类别
-        sug_ownership = req.involves_ownership_check or any(p.flag_ownership for p in selected_profiles)
-        sug_concurrency = req.involves_concurrency_or_lease or any(p.flag_concurrency for p in selected_profiles)
-        sug_cross_store = req.involves_cross_store_or_rollback or any(p.flag_cross_store for p in selected_profiles)
-        sug_complex = req.is_complex or len(selected_profiles) >= 2 or any(p.flag_complex for p in selected_profiles)
+        sug_ownership = req.involves_ownership_check
+        if sug_ownership is None:
+            sug_ownership = any(p.flag_ownership for p in selected_profiles)
+        sug_concurrency = req.involves_concurrency_or_lease
+        if sug_concurrency is None:
+            sug_concurrency = any(p.flag_concurrency for p in selected_profiles)
+        sug_cross_store = req.involves_cross_store_or_rollback
+        if sug_cross_store is None:
+            sug_cross_store = any(p.flag_cross_store for p in selected_profiles)
+        sug_complex = req.is_complex
+        if sug_complex is None:
+            sug_complex = len(selected_profiles) >= 2 or any(p.flag_complex for p in selected_profiles)
 
+        task_intent = f"{clean_title}\n{req.objective_hint.strip()}".lower()
+        is_review = re.search(r"(?:^|\n)\s*(?:review\b|audit\b|审查|审计|复核)", task_intent) or any(
+            phrase in task_intent for phrase in ("独立审查", "独立复核", "只读检查", "independent review", "read-only review")
+        )
         if req.task_type is not None:
             sug_task_type = req.task_type
-        elif any(kw in lower_corpus for kw in ("独立审查", "review", "审计", "复核", "只读检查")):
+        elif is_review:
             sug_task_type = TaskType.REVIEW_CONCURRENCY
-        elif sug_concurrency or any(kw in lower_corpus for kw in ("修复", "缺陷", "竞态", "事务", "bug")):
+        elif sug_concurrency or any(kw in task_intent for kw in ("修复", "缺陷", "竞态", "事务", "bug")):
             sug_task_type = TaskType.IMPLEMENT_TRANSACTION
-        elif any(kw in lower_corpus for kw in ("整理日志", "更新进度", "文档整理", "readme")):
+        elif any(kw in task_intent for kw in ("整理日志", "更新进度", "文档整理", "readme")):
             sug_task_type = TaskType.CHORE
         else:
             sug_task_type = TaskType.IMPLEMENT_GENERAL
@@ -694,6 +708,8 @@ class SpecInferenceService:
             except ValueError:
                 continue
         safe_allowed = safe_allowed[:12]
+        if packet is not None:
+            safe_allowed = self._scope_service.constrain_packet_allowed_files(ws, packet.allowed_files, req.allowed_files)
 
         # 8. 自动生成对应模块的可执行验收命令
         verify_cmds: list[str] = []
@@ -724,6 +740,7 @@ class SpecInferenceService:
         verify_cmds.append("git diff --check")
 
         # 9. 拼装结构化「目标与可验证完成条件」正文
+        empty_packet_scope = packet is not None and not safe_allowed
         is_readonly_review = sug_task_type == TaskType.REVIEW_CONCURRENCY
         suggested_title = clean_title or (
             "执行独立只读并发与一致性审查" if is_readonly_review else "按方案执行工程实现与回归验收"
@@ -737,6 +754,8 @@ class SpecInferenceService:
                 objective_lines.append(
                     f"{plan_ref}围绕「{suggested_title}」执行独立只读并发与一致性审查，逐项核查租约竞态、重复副作用、跨存储一致性与回退安全（只读分析，不修改代码）。"
                 )
+            elif empty_packet_scope:
+                objective_lines.append(f"{plan_ref}围绕「{suggested_title}」完成只读核查并报告结果。")
             else:
                 objective_lines.append(
                     f"{plan_ref}围绕「{suggested_title}」完成受控实现、边界加固与端到端可观测验收。"
@@ -762,6 +781,9 @@ class SpecInferenceService:
                 involves_concurrency_or_lease=sug_concurrency,
                 involves_cross_store_or_rollback=sug_cross_store,
                 is_complex=sug_complex,
+                model_override=req.model_override,
+                effort_override=req.effort_override,
+                sandbox_override=SandboxMode.READ_ONLY if empty_packet_scope else req.sandbox_override,
             )
         )
 

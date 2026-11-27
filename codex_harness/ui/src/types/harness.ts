@@ -99,7 +99,9 @@ export interface SessionSummary {
   parent_thread_id?: string | null;
   agent_nickname?: string | null;
   packet_id?: string | null;
+  packet_path?: string | null;
   run_id?: string | null;
+  cancel_requested?: boolean;
   codex_thread_id?: string | null;
   command_count: number;
   file_count: number;
@@ -221,18 +223,17 @@ export interface SpecInferenceResult {
 
 export interface DispatchFormDraft {
   title: string;
-  objective: string;
+  objective: string | null;
+  workspace: string;
   task_type: string;
-  involves_ownership_check: boolean;
-  involves_concurrency_or_lease: boolean;
-  involves_cross_store_or_rollback: boolean;
-  is_complex: boolean;
+  involves_ownership_check: boolean | null;
+  involves_concurrency_or_lease: boolean | null;
+  involves_cross_store_or_rollback: boolean | null;
+  is_complex: boolean | null;
   plan_doc_path: string;
   packet_path: string;
-  allowed_files_text: string;
-  forbidden_paths_text: string;
-  acceptance_text: string;
-  verification_text: string;
+  allowed_files_text: string | null;
+  verification_text: string | null;
   auto_infer: boolean;
   resume_run_id: string;
   resume_codex_thread_id: string;

@@ -91,7 +91,12 @@ class MonitorService:
             is_subagent=bool(effective_parent),
             parent_thread_id=effective_parent,
             packet_id=latest.packet_id,
+            packet_path=latest.packet_path if latest.packet_id is not None else None,
             run_id=latest.run_id,
+            cancel_requested=(
+                latest.status in (DispatchStatus.QUEUED, DispatchStatus.RUNNING)
+                and self._dispatch_repo.cancellation_requested(latest.run_id)
+            ),
             codex_thread_id=latest.codex_thread_id,
             command_count=total_cmds,
             file_count=len(all_files),
