@@ -223,11 +223,61 @@ class PacketPlanGroup(BaseModel):
     packets: list[TaskPacketInfo] = Field(default_factory=list)
 
 
-class DispatchRequest(BaseModel):
-    """向 Codex 发起显式派单的请求契约。"""
+class PlanDocSummary(BaseModel):
+    """仓库中可供派单关联的方案文档摘要。"""
 
-    title: str = Field(..., min_length=1, max_length=160)
-    objective: str = Field(..., min_length=1)
+    title: str
+    relative_path: str
+    absolute_path: str
+    category: Literal["plan", "agent_work", "task_packet"] = "plan"
+    updated_at: str
+    unchecked_items: int = 0
+    total_items: int = 0
+
+
+class SpecInferenceRequest(BaseModel):
+    """请求后端根据方案、续轮上下文与行业标准自动推导派单规格。"""
+
+    title: str = ""
+    objective_hint: str = ""
+    workspace: str | None = None
+    task_type: TaskType | None = None
+    plan_doc_path: str | None = None
+    packet_path: str | None = None
+    resume_run_id: str | None = None
+    resume_codex_thread_id: str | None = None
+    involves_ownership_check: bool = False
+    involves_concurrency_or_lease: bool = False
+    involves_cross_store_or_rollback: bool = False
+    is_complex: bool = False
+
+
+class SpecInferenceResult(BaseModel):
+    """基于方案文档、历史会话与行业功能模块完成标准推导出的派单规格建议。"""
+
+    suggested_title: str
+    suggested_task_type: TaskType
+    suggested_involves_ownership_check: bool = False
+    suggested_involves_concurrency_or_lease: bool = False
+    suggested_involves_cross_store_or_rollback: bool = False
+    suggested_is_complex: bool = False
+    objective: str
+    acceptance_criteria: list[str] = Field(default_factory=list)
+    allowed_files: list[str] = Field(default_factory=list)
+    forbidden_paths: list[str] = Field(default_factory=list)
+    verification_commands: list[str] = Field(default_factory=list)
+    matched_domains: list[str] = Field(default_factory=list)
+    matched_plan_docs: list[str] = Field(default_factory=list)
+    industry_standards_applied: list[str] = Field(default_factory=list)
+    rationale: str = ""
+    routing_preview: RoutingDecision
+
+
+class DispatchRequest(BaseModel):
+    """向 Codex 发起显式派单的请求契约（支持按方案与行业标准自动补全空白字段）。"""
+
+    title: str = Field(..., min_length=1, max_length=180)
+    objective: str = ""
     workspace: str | None = None
     task_type: TaskType = TaskType.IMPLEMENT_GENERAL
     involves_ownership_check: bool = False
@@ -237,11 +287,13 @@ class DispatchRequest(BaseModel):
     model_override: str | None = None
     effort_override: ReasoningEffort | None = None
     sandbox_override: SandboxMode | None = None
+    plan_doc_path: str | None = None
     packet_path: str | None = None
     allowed_files: list[str] = Field(default_factory=list)
     forbidden_paths: list[str] = Field(default_factory=list)
     acceptance_criteria: list[str] = Field(default_factory=list)
     verification_commands: list[str] = Field(default_factory=list)
+    auto_infer: bool = True
     source_model: str = "gemini-4-neon-high"
     resume_run_id: str | None = None
     resume_codex_thread_id: str | None = None

@@ -699,6 +699,72 @@ def test_monitor_nests_subagents_under_root_conversation_and_merges_worktrees(tm
     assert len(search_snap.project_groups[0].sessions[0].child_sessions) == 1
 
 
+def test_spec_inference_auto_generates_industry_dod_allowlist_and_commands(tmp_path: Path) -> None:
+    """验证按方案与行业软件模块完成标准自动推导目标、真实白名单、验收命令与干跑自动补全。"""
+    ws = tmp_path / "repo"
+    (ws / "docs" / "superpowers" / "plans").mkdir(parents=True)
+    (ws / "api" / "routes").mkdir(parents=True)
+    (ws / "tests" / "api").mkdir(parents=True)
+    (ws / "web" / "src" / "pages").mkdir(parents=True)
+
+    (ws / "api" / "routes" / "documents.py").write_text("# docs route\n", encoding="utf-8")
+    (ws / "tests" / "api" / "test_documents_routes.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+    (ws / "web" / "package.json").write_text('{"name":"demo-web"}\n', encoding="utf-8")
+    (ws / "web" / "src" / "pages" / "DocumentsPage.tsx").write_text("export function DocumentsPage() { return null }\n", encoding="utf-8")
+    (ws / ".env").write_text("SECRET=1\n", encoding="utf-8")
+
+    plan = ws / "docs" / "superpowers" / "plans" / "2026-11-26-p3-preview.md"
+    plan.write_text(
+        """# P3 原文预览与页面入口计划
+- [ ] 补齐 `api/routes/documents.py` 原文预览归属鉴权与 415/404 校验
+- [ ] 更新 `web/src/pages/DocumentsPage.tsx` 预览入口，同时忽略 `.env`
+""",
+        encoding="utf-8",
+    )
+
+    server = build_default_server(
+        workspace=ws,
+        data_dir=tmp_path / "data",
+        session_roots=[tmp_path / "sessions"],
+    )
+
+    infer_res = server.call_tool(
+        "codex_infer_dispatch_spec",
+        {
+            "title": "续轮派单：续轮派单：核对 P3 计划、原文预览接口和现有页面入口",
+            "workspace": str(ws),
+        },
+    )
+    assert infer_res["isError"] is False
+    sc = infer_res["structuredContent"]
+    assert sc["suggested_title"] == "核对 P3 计划、原文预览接口和现有页面入口"
+    assert "docs/superpowers/plans/2026-11-26-p3-preview.md" in sc["matched_plan_docs"]
+    assert any("API" in dom for dom in sc["matched_domains"])
+    assert any("前端" in dom for dom in sc["matched_domains"])
+    assert "api/routes/documents.py" in sc["allowed_files"]
+    assert "tests/api/test_documents_routes.py" in sc["allowed_files"]
+    assert ".env" not in sc["allowed_files"]
+    assert any("pytest" in cmd for cmd in sc["verification_commands"])
+    assert any("npm --prefix web run typecheck" in cmd for cmd in sc["verification_commands"])
+    assert len(sc["acceptance_criteria"]) >= 3
+
+    # 验证 codex_dispatch 留空 objective/allowed_files/verification_commands 时自动推导补全
+    dry_res = server.call_tool(
+        "codex_dispatch",
+        {
+            "title": "续轮派单：核对 P3 计划与原文预览接口",
+            "workspace": str(ws),
+            "auto_infer": True,
+            "dry_run": True,
+        },
+    )
+    assert dry_res["isError"] is False
+    dry_sc = dry_res["structuredContent"]
+    assert dry_sc["status"] == DispatchStatus.DRY_RUN.value
+    assert "api/routes/documents.py" in dry_sc["compiled_prompt"]
+    assert "Verification Commands" in dry_sc["compiled_prompt"]
+
+
 def test_install_plugin_generates_valid_bundle(tmp_path: Path) -> None:
     """验证 install_plugin 生成完整的 plugin.json、mcp_config.json、launcher 与单文件 HTML。"""
     from codex_harness.install_plugin import install_plugin

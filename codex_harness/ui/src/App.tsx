@@ -111,7 +111,14 @@ export function App() {
           <DispatchView
             draft={harness.dispatchDraft}
             onChangeDraft={harness.setDispatchDraft}
+            planDocs={harness.planDocs}
             routingPreview={harness.routingPreview}
+            inferredSpec={harness.inferredSpec}
+            inferring={harness.inferringSpec}
+            onInferSpec={(override, respectTaskType) => {
+              void harness.inferDispatchSpec(override, respectTaskType);
+            }}
+            onResetInference={() => harness.setInferredSpec(null)}
             submitting={harness.submittingDispatch}
             lastResult={harness.lastDispatchResult}
             onSubmit={(dryRun) => {

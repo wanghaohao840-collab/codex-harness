@@ -17,11 +17,12 @@ from codex_harness.model.entities import SandboxMode
 from codex_harness.repository.dispatch_repository import DispatchRepository
 from codex_harness.repository.packet_repository import PacketRepository
 from codex_harness.repository.session_repository import SessionRepository
-from codex_harness.schema.contracts import DispatchRequest, RoutingRequest
+from codex_harness.schema.contracts import DispatchRequest, RoutingRequest, SpecInferenceRequest
 from codex_harness.service.dispatch_service import DispatchService
 from codex_harness.service.monitor_service import MonitorService
 from codex_harness.service.routing_service import RoutingService
 from codex_harness.service.scope_service import ScopeService
+from codex_harness.service.spec_inference_service import SpecInferenceService
 
 LOGGER = logging.getLogger(__name__)
 
@@ -73,6 +74,7 @@ class CodexHarnessMcpServer:
         scope_service: ScopeService,
         dispatch_service: DispatchService,
         monitor_service: MonitorService,
+        spec_inference_service: SpecInferenceService,
         app_html_path: Path | None = None,
     ) -> None:
         self._workspace = workspace.resolve()
@@ -84,6 +86,7 @@ class CodexHarnessMcpServer:
         self._scope_service = scope_service
         self._dispatch_service = dispatch_service
         self._monitor_service = monitor_service
+        self._spec_inference_service = spec_inference_service
         self._app_html_path = app_html_path
 
     def _load_app_html(self) -> str:
@@ -131,6 +134,12 @@ class CodexHarnessMcpServer:
                 "title": "路由 Codex 模型与门禁",
                 "description": "依据 AGENTS.md 模型分工规则，根据任务类型与风险标志返回推荐角色、模型、推理强度、沙箱和强制门禁。",
                 "inputSchema": RoutingRequest.model_json_schema(),
+            },
+            {
+                "name": "codex_infer_dispatch_spec",
+                "title": "按方案与行业标准智能推导派单规格",
+                "description": "根据仓库方案文档、续轮会话上下文与行业软件功能模块完成标准，自动推导目标与可验证完成条件、允许改动文件白名单、验收命令与推荐风险路由。",
+                "inputSchema": SpecInferenceRequest.model_json_schema(),
             },
             {
                 "name": "codex_list_task_packets",
@@ -235,6 +244,20 @@ class CodexHarnessMcpServer:
                 "_meta": APP_ONLY_META,
             },
             {
+                "name": "app_list_plan_docs",
+                "title": "App 获取仓库方案文档列表",
+                "description": "前端派单表单加载 docs/superpowers/plans 与 docs/agent-work 方案清单。",
+                "inputSchema": {"type": "object", "properties": {}},
+                "_meta": APP_ONLY_META,
+            },
+            {
+                "name": "app_infer_dispatch_spec",
+                "title": "App 智能推导目标、白名单与验收命令",
+                "description": "前端派单表单基于方案、续轮上下文与行业功能模块完成标准自动生成完整规格。",
+                "inputSchema": SpecInferenceRequest.model_json_schema(),
+                "_meta": APP_ONLY_META,
+            },
+            {
                 "name": "app_create_dispatch",
                 "title": "App 发起显式派单",
                 "description": "前端派单表单提交接口。",
@@ -313,6 +336,20 @@ class CodexHarnessMcpServer:
                     f"依据: {decision.rationale}"
                 )
                 return self._ok(text, decision.model_dump())
+
+            if name in ("codex_infer_dispatch_spec", "app_infer_dispatch_spec"):
+                req = SpecInferenceRequest.model_validate(args)
+                spec = self._spec_inference_service.infer(req)
+                text = (
+                    f"已推导派单规格：{spec.rationale}\n"
+                    f"白名单 ({len(spec.allowed_files)}): {', '.join(spec.allowed_files[:6])}\n"
+                    f"验收命令 ({len(spec.verification_commands)}): {' ; '.join(spec.verification_commands[:3])}"
+                )
+                return self._ok(text, spec.model_dump())
+
+            if name == "app_list_plan_docs":
+                docs = self._spec_inference_service.list_plan_docs()
+                return self._ok("ok", {"plans": [d.model_dump() for d in docs]})
 
             if name in ("codex_list_task_packets", "app_get_task_packets"):
                 plan_filter = args.get("plan_filter")
@@ -553,11 +590,20 @@ def build_default_server(
     packet_repo = PacketRepository(workspace=workspace)
     routing_service = RoutingService()
     scope_service = ScopeService()
+    spec_inference_service = SpecInferenceService(
+        workspace=workspace,
+        session_repo=session_repo,
+        dispatch_repo=dispatch_repo,
+        packet_repo=packet_repo,
+        routing_service=routing_service,
+        scope_service=scope_service,
+    )
     dispatch_service = DispatchService(
         default_workspace=workspace,
         dispatch_repo=dispatch_repo,
         routing_service=routing_service,
         scope_service=scope_service,
+        spec_inference_service=spec_inference_service,
     )
     monitor_service = MonitorService(
         workspace=workspace,
@@ -575,6 +621,7 @@ def build_default_server(
         scope_service=scope_service,
         dispatch_service=dispatch_service,
         monitor_service=monitor_service,
+        spec_inference_service=spec_inference_service,
         app_html_path=app_html_path,
     )
 

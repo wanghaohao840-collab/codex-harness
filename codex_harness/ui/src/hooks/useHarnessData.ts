@@ -5,8 +5,10 @@ import type {
   DispatchResponsePayload,
   HarnessViewMode,
   PacketPlanGroup,
+  PlanDocSummary,
   RoutingDecision,
   SessionDetail,
+  SpecInferenceResult,
   TaskPacketInfo,
 } from '../types/harness';
 import type { InitialToolPayload } from './useMcpApp';
@@ -19,14 +21,20 @@ export const EMPTY_DISPATCH_DRAFT: DispatchFormDraft = {
   involves_concurrency_or_lease: false,
   involves_cross_store_or_rollback: false,
   is_complex: false,
+  plan_doc_path: '',
   packet_path: '',
   allowed_files_text: '',
   forbidden_paths_text: '',
   acceptance_text: '',
   verification_text: '',
+  auto_infer: true,
   resume_run_id: '',
   resume_codex_thread_id: '',
 };
+
+function stripFollowUpPrefix(raw: string): string {
+  return raw.replace(/^(?:续轮派单\s*[:：]\s*)+/, '').trim();
+}
 
 interface UseHarnessDataParams {
   connected: boolean;
@@ -59,7 +67,10 @@ export function useHarnessData({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const [dispatchDraft, setDispatchDraft] = useState<DispatchFormDraft>(EMPTY_DISPATCH_DRAFT);
+  const [planDocs, setPlanDocs] = useState<PlanDocSummary[]>([]);
   const [routingPreview, setRoutingPreview] = useState<RoutingDecision | null>(null);
+  const [inferredSpec, setInferredSpec] = useState<SpecInferenceResult | null>(null);
+  const [inferringSpec, setInferringSpec] = useState(false);
   const [submittingDispatch, setSubmittingDispatch] = useState(false);
   const [lastDispatchResult, setLastDispatchResult] = useState<DispatchResponsePayload | null>(null);
 
@@ -152,6 +163,65 @@ export function useHarnessData({
     }
   }, [connected, callServerTool]);
 
+  const refreshPlanDocs = useCallback(async () => {
+    if (!connected) return;
+    try {
+      const data = await callServerTool<{ plans: PlanDocSummary[] }>('app_list_plan_docs', {});
+      setPlanDocs(data.plans ?? []);
+    } catch {
+      // 方案列表非关键路径，静默忽略
+    }
+  }, [connected, callServerTool]);
+
+  const inferDispatchSpec = useCallback(
+    async (draftOverride?: DispatchFormDraft, respectManualTaskType = false) => {
+      if (!connected) return;
+      const src = draftOverride ?? dispatchDraft;
+      setInferringSpec(true);
+      setErrorMessage(null);
+      try {
+        const res = await callServerTool<SpecInferenceResult>('app_infer_dispatch_spec', {
+          title: stripFollowUpPrefix(src.title),
+          objective_hint: '',
+          task_type: respectManualTaskType ? src.task_type : undefined,
+          plan_doc_path: src.plan_doc_path.trim() || undefined,
+          packet_path: src.packet_path.trim() || undefined,
+          resume_run_id: src.resume_run_id.trim() || undefined,
+          resume_codex_thread_id: src.resume_codex_thread_id.trim() || undefined,
+          involves_ownership_check: src.involves_ownership_check,
+          involves_concurrency_or_lease: src.involves_concurrency_or_lease,
+          involves_cross_store_or_rollback: src.involves_cross_store_or_rollback,
+          is_complex: src.is_complex,
+        });
+        setInferredSpec(res);
+        setRoutingPreview(res.routing_preview);
+        setDispatchDraft((prev) => {
+          const base = draftOverride ?? prev;
+          return {
+            ...base,
+            title: base.title.trim() ? stripFollowUpPrefix(base.title) : res.suggested_title,
+            task_type: respectManualTaskType ? base.task_type : res.suggested_task_type,
+            involves_ownership_check: res.suggested_involves_ownership_check,
+            involves_concurrency_or_lease: res.suggested_involves_concurrency_or_lease,
+            involves_cross_store_or_rollback: res.suggested_involves_cross_store_or_rollback,
+            is_complex: res.suggested_is_complex,
+            plan_doc_path: base.plan_doc_path || res.matched_plan_docs[0] || '',
+            objective: res.objective,
+            allowed_files_text: res.allowed_files.join('\n'),
+            forbidden_paths_text: res.forbidden_paths.join('\n'),
+            acceptance_text: res.acceptance_criteria.join('\n'),
+            verification_text: res.verification_commands.join('\n'),
+          };
+        });
+      } catch (err: unknown) {
+        setErrorMessage(err instanceof Error ? err.message : String(err));
+      } finally {
+        setInferringSpec(false);
+      }
+    },
+    [connected, dispatchDraft, callServerTool],
+  );
+
   // 初次连接拉取快照
   useEffect(() => {
     if (!connected) return;
@@ -164,12 +234,15 @@ export function useHarnessData({
     void refreshDetail(selectedSessionId, true);
   }, [connected, selectedSessionId, refreshDetail]);
 
-  // 切换到任务包视图时刷新任务包树
+  // 切换到任务包或派单视图时按需加载对应仓库清单
   useEffect(() => {
-    if (connected && viewMode === 'packets') {
+    if (!connected) return;
+    if (viewMode === 'packets') {
       void refreshTaskPackets();
+    } else if (viewMode === 'dispatch') {
+      void refreshPlanDocs();
     }
-  }, [connected, viewMode, refreshTaskPackets]);
+  }, [connected, viewMode, refreshTaskPackets, refreshPlanDocs]);
 
   // 实时同步轮询（默认 2.8s，仅在 liveSync 开启时运行）
   useEffect(() => {
@@ -222,40 +295,59 @@ export function useHarnessData({
     setViewMode('monitor');
   }, []);
 
-  const prepareDispatchFromPacket = useCallback((packet: TaskPacketInfo) => {
-    setLastDispatchResult(null);
-    setDispatchDraft({
-      ...EMPTY_DISPATCH_DRAFT,
-      title: `实现任务包 ${packet.packet_id}: ${packet.title}`,
-      objective:
-        packet.goal_excerpt ||
-        `请严格按任务包 ${packet.relative_path} 完成实现与验收，不要改动白名单之外的文件。`,
-      task_type: 'implement_general',
-      packet_path: packet.relative_path,
-      allowed_files_text: packet.allowed_files.join('\n'),
-      verification_text: packet.verification_commands.join('\n'),
-    });
-    setViewMode('dispatch');
-  }, []);
+  const prepareDispatchFromPacket = useCallback(
+    (packet: TaskPacketInfo) => {
+      setLastDispatchResult(null);
+      const nextDraft: DispatchFormDraft = {
+        ...EMPTY_DISPATCH_DRAFT,
+        title: `实现任务包 ${packet.packet_id}: ${packet.title}`,
+        objective: packet.goal_excerpt || '',
+        task_type: 'implement_general',
+        packet_path: packet.relative_path,
+        allowed_files_text: packet.allowed_files.join('\n'),
+        verification_text: packet.verification_commands.join('\n'),
+      };
+      setDispatchDraft(nextDraft);
+      setViewMode('dispatch');
+      void inferDispatchSpec(nextDraft, false);
+    },
+    [inferDispatchSpec],
+  );
 
-  const prepareFollowUpDispatch = useCallback((detail: SessionDetail) => {
-    setLastDispatchResult(null);
-    const s = detail.summary;
-    setDispatchDraft({
-      ...EMPTY_DISPATCH_DRAFT,
-      title: `续轮派单：${s.title}`,
-      objective: '',
-      task_type: s.role === 'astra' ? 'review_concurrency' : 'implement_general',
-      resume_run_id: s.run_id ?? '',
-      resume_codex_thread_id: s.codex_thread_id ?? '',
-    });
-    setViewMode('dispatch');
-  }, []);
+  const prepareFollowUpDispatch = useCallback(
+    (detail: SessionDetail) => {
+      setLastDispatchResult(null);
+      const s = detail.summary;
+      const baseTitle = stripFollowUpPrefix(s.title);
+      const nextDraft: DispatchFormDraft = {
+        ...EMPTY_DISPATCH_DRAFT,
+        title: baseTitle,
+        objective: '',
+        task_type: s.role === 'astra' ? 'review_concurrency' : 'implement_general',
+        resume_run_id: s.run_id ?? '',
+        resume_codex_thread_id: s.codex_thread_id ?? '',
+      };
+      setDispatchDraft(nextDraft);
+      setViewMode('dispatch');
+      // 进入续轮派单后立刻依据方案、历史轨迹与行业标准自动推导目标、白名单与验收命令
+      void inferDispatchSpec(nextDraft, false);
+    },
+    [inferDispatchSpec],
+  );
 
   const submitDispatch = useCallback(
     async (dryRun: boolean) => {
-      if (!dispatchDraft.title.trim() || !dispatchDraft.objective.trim()) {
-        setErrorMessage('请填写派单标题与任务目标');
+      const cleanTitle = stripFollowUpPrefix(dispatchDraft.title);
+      if (
+        !cleanTitle &&
+        !dispatchDraft.plan_doc_path.trim() &&
+        !dispatchDraft.packet_path.trim()
+      ) {
+        setErrorMessage('请至少填写派单标题或选择一份仓库方案文档');
+        return;
+      }
+      if (!dispatchDraft.auto_infer && !dispatchDraft.objective.trim()) {
+        setErrorMessage('未启用自动补全时，请填写目标与可验证完成条件');
         return;
       }
       setSubmittingDispatch(true);
@@ -268,18 +360,20 @@ export function useHarnessData({
             .filter(Boolean);
 
         const res = await callServerTool<DispatchResponsePayload>('app_create_dispatch', {
-          title: dispatchDraft.title.trim(),
+          title: cleanTitle || dispatchDraft.plan_doc_path || '按方案执行派单任务',
           objective: dispatchDraft.objective.trim(),
           task_type: dispatchDraft.task_type,
           involves_ownership_check: dispatchDraft.involves_ownership_check,
           involves_concurrency_or_lease: dispatchDraft.involves_concurrency_or_lease,
           involves_cross_store_or_rollback: dispatchDraft.involves_cross_store_or_rollback,
           is_complex: dispatchDraft.is_complex,
+          plan_doc_path: dispatchDraft.plan_doc_path.trim() || undefined,
           packet_path: dispatchDraft.packet_path.trim() || undefined,
           allowed_files: splitLines(dispatchDraft.allowed_files_text),
           forbidden_paths: splitLines(dispatchDraft.forbidden_paths_text),
           acceptance_criteria: splitLines(dispatchDraft.acceptance_text),
           verification_commands: splitLines(dispatchDraft.verification_text),
+          auto_infer: dispatchDraft.auto_infer,
           resume_run_id: dispatchDraft.resume_run_id.trim() || undefined,
           resume_codex_thread_id: dispatchDraft.resume_codex_thread_id.trim() || undefined,
           dry_run: dryRun,
@@ -334,7 +428,12 @@ export function useHarnessData({
     setErrorMessage,
     dispatchDraft,
     setDispatchDraft,
+    planDocs,
     routingPreview,
+    inferredSpec,
+    setInferredSpec,
+    inferringSpec,
+    inferDispatchSpec,
     submittingDispatch,
     lastDispatchResult,
     setLastDispatchResult,

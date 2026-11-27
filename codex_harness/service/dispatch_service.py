@@ -22,9 +22,11 @@ from codex_harness.schema.contracts import (
     DispatchRoundRecord,
     RoutingDecision,
     RoutingRequest,
+    SpecInferenceRequest,
 )
 from codex_harness.service.routing_service import RoutingService
 from codex_harness.service.scope_service import ScopeService
+from codex_harness.service.spec_inference_service import SpecInferenceService, strip_followup_prefix
 
 LOGGER = logging.getLogger(__name__)
 
@@ -66,11 +68,13 @@ class DispatchService:
         dispatch_repo: DispatchRepository,
         routing_service: RoutingService,
         scope_service: ScopeService,
+        spec_inference_service: SpecInferenceService | None = None,
     ) -> None:
         self._default_workspace = default_workspace.resolve()
         self._dispatch_repo = dispatch_repo
         self._routing_service = routing_service
         self._scope_service = scope_service
+        self._spec_inference_service = spec_inference_service
         self._lock = threading.RLock()
         self._active_procs: dict[str, subprocess.Popen[str]] = {}
         self._cancelled_runs: set[str] = set()
@@ -184,7 +188,11 @@ class DispatchService:
 
         preflight_warnings: list[str] = []
         allowed_raw = list(req.allowed_files)
+        forbidden_raw = list(req.forbidden_paths)
+        acceptance_list = list(req.acceptance_criteria)
         verify_cmds = list(req.verification_commands)
+        objective_text = req.objective.strip()
+        clean_title = strip_followup_prefix(req.title) or req.title.strip()
         packet_id: str | None = None
         packet_rel_path: str | None = None
 
@@ -207,9 +215,53 @@ class DispatchService:
             if not verify_cmds and packet.verification_commands:
                 verify_cmds = list(packet.verification_commands)
 
+        # 1b. 若开启自动推导且存在未手填的目标/白名单/验收条件/命令，按方案与行业标准自动补全
+        needs_infer = req.auto_infer and (
+            not objective_text or not allowed_raw or not verify_cmds or not acceptance_list
+        )
+        if needs_infer and self._spec_inference_service is not None:
+            inferred = self._spec_inference_service.infer(
+                SpecInferenceRequest(
+                    title=clean_title,
+                    objective_hint=objective_text,
+                    workspace=str(workspace),
+                    task_type=req.task_type,
+                    plan_doc_path=req.plan_doc_path,
+                    packet_path=req.packet_path,
+                    resume_run_id=req.resume_run_id,
+                    resume_codex_thread_id=req.resume_codex_thread_id,
+                    involves_ownership_check=req.involves_ownership_check,
+                    involves_concurrency_or_lease=req.involves_concurrency_or_lease,
+                    involves_cross_store_or_rollback=req.involves_cross_store_or_rollback,
+                    is_complex=req.is_complex,
+                )
+            )
+            if not objective_text:
+                objective_text = inferred.objective
+            if not acceptance_list:
+                acceptance_list = list(inferred.acceptance_criteria)
+            if not allowed_raw:
+                allowed_raw = list(inferred.allowed_files)
+            if not forbidden_raw:
+                forbidden_raw = list(inferred.forbidden_paths)
+            if not verify_cmds:
+                verify_cmds = list(inferred.verification_commands)
+            preflight_warnings.append(f"已按方案与行业功能模块标准自动补全规格：{inferred.rationale}")
+
+        if not objective_text:
+            raise ValueError("缺少派单目标（objective），请填写目标描述或启用 auto_infer 自动推导。")
+
         # 2. 路径边界合法性校验
         allowed_files = self._scope_service.validate_allowed_files(workspace, allowed_raw)
-        forbidden_paths = self._scope_service.validate_forbidden_paths(workspace, req.forbidden_paths)
+        forbidden_paths = self._scope_service.validate_forbidden_paths(workspace, forbidden_raw)
+
+        effective_req = req.model_copy(
+            update={
+                "title": clean_title,
+                "objective": objective_text,
+                "acceptance_criteria": acceptance_list,
+            }
+        )
 
         # 3. 模型与风险路由
         routing = self._routing_service.resolve(
@@ -244,13 +296,13 @@ class DispatchService:
                 resume_thread_id = prev.codex_thread_id
 
         compiled_prompt = self.compile_dispatch_prompt(
-            req=req,
+            req=effective_req,
             routing=routing,
             workspace=workspace,
             allowed_files=allowed_files,
             forbidden_paths=forbidden_paths,
             verification_commands=verify_cmds,
-            packet_rel_path=packet_rel_path,
+            packet_rel_path=packet_rel_path or req.plan_doc_path,
         )
 
         codex_bin = resolve_codex_executable()
@@ -284,17 +336,17 @@ class DispatchService:
             run_id=run_id,
             session_id=session_id,
             round_number=round_number,
-            title=req.title.strip(),
+            title=clean_title,
             workspace=str(workspace),
             project_name=derive_project_name(str(workspace)),
             source_agent="Antigravity",
             source_model=req.source_model,
             routing=routing,
             packet_id=packet_id,
-            packet_path=packet_rel_path,
+            packet_path=packet_rel_path or req.plan_doc_path,
             allowed_files=allowed_files,
             forbidden_paths=forbidden_paths,
-            acceptance_criteria=req.acceptance_criteria,
+            acceptance_criteria=acceptance_list,
             verification_commands=verify_cmds,
             compiled_prompt=compiled_prompt,
             status=DispatchStatus.RUNNING,
