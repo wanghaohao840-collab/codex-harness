@@ -32,17 +32,17 @@ LOGGER = logging.getLogger(__name__)
 
 
 def resolve_codex_executable() -> str | None:
-    """按 Windows 优先顺序定位本机 Codex CLI 可执行文件。"""
+    """按优先顺序定位本机 Codex CLI，优先使用与桌面运行时同步的新版原生 codex.exe。"""
     env_override = os.getenv("CODEX_CLI_PATH")
     if env_override and Path(env_override).exists():
         return env_override
 
-    for candidate in ("codex.cmd", "codex.exe", "codex"):
-        found = shutil.which(candidate)
-        if found:
-            return found
+    # NOTE: 优先使用 Codex Desktop 运行时附带的原生 codex.exe（支持最新模型元数据与缓存格式），
+    # 避免旧版 npm global codex.cmd 在解析 models cache 时降级并多消耗大量 token。
+    desktop_plugin_exe = Path.home() / ".codex" / "plugins" / ".plugin-appserver" / "codex.exe"
+    if desktop_plugin_exe.exists():
+        return str(desktop_plugin_exe)
 
-    # 兜底检查 Microsoft Store WindowsApps 安装路径
     winapps_root = Path(r"C:\Program Files\WindowsApps")
     if winapps_root.exists():
         try:
@@ -52,6 +52,12 @@ def resolve_codex_executable() -> str | None:
                     return str(exe)
         except OSError:
             pass
+
+    for candidate in ("codex.exe", "codex.cmd", "codex"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+
     return None
 
 
@@ -152,6 +158,17 @@ class DispatchService:
         resume_thread_id: str | None,
     ) -> list[str]:
         """构造非交互 codex exec（或 resume）命令行参数，Prompt 通过 stdin（`-`）传入。"""
+        # NOTE: 显式关闭 web_search（规避 ~/.codex/config.toml 中 web_search="indexed" 在
+        # openai-http 接口上序列化不支持字段 tools[N].index_gated_web_access 的 400 报错），
+        # 并禁用子进程递归拉起本插件自身 MCP 服务。
+        common_overrides = [
+            "-c",
+            f'model_reasoning_effort="{routing.effort.value}"',
+            "-c",
+            'web_search="disabled"',
+            "-c",
+            "mcp_servers.codex-harness.enabled=false",
+        ]
         if resume_thread_id:
             return [
                 codex_bin,
@@ -162,7 +179,8 @@ class DispatchService:
                 "-m",
                 routing.model,
                 "-c",
-                f'model_reasoning_effort="{routing.effort.value}"',
+                f'sandbox_mode="{routing.sandbox.value}"',
+                *common_overrides,
                 "-",
             ]
         return [
@@ -173,12 +191,29 @@ class DispatchService:
             str(workspace),
             "-m",
             routing.model,
-            "-c",
-            f'model_reasoning_effort="{routing.effort.value}"',
             "-s",
             routing.sandbox.value,
+            *common_overrides,
             "-",
         ]
+
+    @staticmethod
+    def _build_child_env(workspace: Path) -> dict[str, str]:
+        """构造子进程环境变量，强制将 CODEX_HOME 隔离到 ~/.codex 避免在目标仓库内解压 skills/.system。"""
+        env = dict(os.environ)
+        default_codex_home = (Path.home() / ".codex").resolve()
+        ws_resolved = workspace.resolve()
+        raw_home = env.get("CODEX_HOME")
+        if not raw_home:
+            env["CODEX_HOME"] = str(default_codex_home)
+        else:
+            try:
+                Path(raw_home).resolve().relative_to(ws_resolved)
+                # CODEX_HOME 落在目标仓库内部会导致 Codex 自动向仓库写入 skills/.system/ 与 sqlite
+                env["CODEX_HOME"] = str(default_codex_home)
+            except (OSError, ValueError):
+                pass
+        return env
 
     def dispatch(self, req: DispatchRequest) -> DispatchResponse:
         """执行前置门禁校验、持久化派单记录，并在非 dry_run 模式下后台拉起 Codex。"""
@@ -392,6 +427,7 @@ class DispatchService:
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(workspace),
+                env=self._build_child_env(workspace),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

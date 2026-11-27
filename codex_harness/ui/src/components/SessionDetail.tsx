@@ -271,6 +271,10 @@ function DialogueTurn({
       if (item.kind === 'subagent' && item.subagent?.kind === 'interacted' && item.subagent.agent_path === '/root') {
         return false;
       }
+      // 若底部已有同内容的 Codex 中断提示，则不在过程列表里重复堆叠同一报错
+      if (item.kind === 'error' && turn.error_message && item.text?.trim() === turn.error_message.trim()) {
+        return false;
+      }
       return true;
     });
 

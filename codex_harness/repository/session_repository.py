@@ -179,6 +179,25 @@ def _iso_from_mtime(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
 
 
+def _format_clean_error_message(raw_err: str) -> str:
+    """将上游 API 返回的 JSON 错误体提取为精炼人类可读提示。"""
+    cleaned = raw_err.strip()
+    if cleaned.startswith("{") and cleaned.endswith("}"):
+        try:
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, dict):
+                inner = parsed.get("error")
+                if isinstance(inner, dict) and inner.get("message"):
+                    code = inner.get("code") or inner.get("type")
+                    msg = str(inner["message"])
+                    return f"{msg} ({code})" if code else msg
+                if parsed.get("message"):
+                    return str(parsed["message"])
+        except json.JSONDecodeError:
+            pass
+    return cleaned
+
+
 def parse_exec_events_file(events_path: Path) -> dict[str, Any]:
     """解析 codex exec --json 输出的实时事件流，提取线程 ID、命令、改动文件与时间线。"""
     timeline: list[TimelineItem] = []
@@ -187,6 +206,7 @@ def parse_exec_events_file(events_path: Path) -> dict[str, Any]:
     codex_thread_id: str | None = None
     final_answer: str | None = None
     error_message: str | None = None
+    seen_errors: set[str] = set()
 
     if not events_path.exists():
         return {
@@ -223,10 +243,13 @@ def parse_exec_events_file(events_path: Path) -> dict[str, Any]:
 
             if evt_type in ("error", "turn.failed"):
                 err = evt.get("message") or (evt.get("error") or {}).get("message")
-                if isinstance(err, str) and err:
-                    error_message = err
-                    seq += 1
-                    timeline.append(TimelineItem(id=f"exec-err-{seq}", kind="error", timestamp=ts, text=err))
+                if isinstance(err, str) and err.strip():
+                    clean_err = _format_clean_error_message(err)
+                    error_message = clean_err
+                    if clean_err not in seen_errors:
+                        seen_errors.add(clean_err)
+                        seq += 1
+                        timeline.append(TimelineItem(id=f"exec-err-{seq}", kind="error", timestamp=ts, text=clean_err))
                 continue
 
             if evt_type in ("item.completed", "item.updated"):

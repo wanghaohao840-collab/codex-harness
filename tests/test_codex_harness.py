@@ -765,6 +765,63 @@ def test_spec_inference_auto_generates_industry_dod_allowlist_and_commands(tmp_p
     assert "Verification Commands" in dry_sc["compiled_prompt"]
 
 
+def test_dispatch_command_overrides_codex_home_isolation_and_error_dedup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """回归：禁用 web_search 防 index_gated_web_access 400、隔离 CODEX_HOME、忽略 skills/.system 误报并去重报错。"""
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    dispatch_svc = DispatchService(
+        default_workspace=ws,
+        dispatch_repo=DispatchRepository(tmp_path / "data"),
+        routing_service=RoutingService(),
+        scope_service=ScopeService(),
+    )
+    routing = RoutingService().resolve(RoutingRequest(task_type=TaskType.REVIEW_CONCURRENCY))
+
+    cmd_fresh = dispatch_svc._build_codex_command("codex.exe", ws, routing, resume_thread_id=None)
+    assert 'web_search="disabled"' in cmd_fresh
+    assert "mcp_servers.codex-harness.enabled=false" in cmd_fresh
+
+    cmd_resume = dispatch_svc._build_codex_command("codex.exe", ws, routing, resume_thread_id="thread-abc")
+    assert 'web_search="disabled"' in cmd_resume
+    assert 'sandbox_mode="read-only"' in cmd_resume
+
+    monkeypatch.setenv("CODEX_HOME", str(ws))
+    child_env = dispatch_svc._build_child_env(ws)
+    assert Path(child_env["CODEX_HOME"]).resolve() != ws.resolve()
+
+    # 只读审查忽略 Codex 运行时自动释放的 skills/.system/*
+    audit = ScopeService().audit_scope(
+        workspace=ws,
+        allowed_files=[],
+        forbidden_paths=[],
+        observed_files=[
+            "skills/.system/plugin-creator/SKILL.md",
+            "skills/.system/openai-docs/scripts/resolve-latest-model-info.js",
+            "logs_2.sqlite",
+        ],
+        read_only_expected=True,
+    )
+    assert audit.status == ScopeAuditStatus.CLEAN
+    assert audit.out_of_scope_files == []
+
+    # 去重相同 JSON 错误并提取人类可读消息
+    ev = tmp_path / "dup_err.events.jsonl"
+    raw_json_err = json.dumps({"error": {"message": "Unknown parameter: 'tools[32].index_gated_web_access'.", "code": "unknown_parameter"}})
+    ev.write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "error", "message": raw_json_err}),
+                json.dumps({"type": "turn.failed", "error": {"message": raw_json_err}}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    parsed = parse_exec_events_file(ev)
+    assert len(parsed["timeline"]) == 1
+    assert parsed["error_message"] == "Unknown parameter: 'tools[32].index_gated_web_access'. (unknown_parameter)"
+
+
 def test_install_plugin_generates_valid_bundle(tmp_path: Path) -> None:
     """验证 install_plugin 生成完整的 plugin.json、mcp_config.json、launcher 与单文件 HTML。"""
     from codex_harness.install_plugin import install_plugin

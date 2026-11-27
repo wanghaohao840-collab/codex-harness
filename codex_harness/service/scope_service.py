@@ -49,6 +49,34 @@ def _matches_rule(rel_path: str, rule: str) -> bool:
     return norm_path == norm_rule or norm_path.startswith(norm_rule + "/")
 
 
+# NOTE: Codex 内部运行时同步文件与本地临时测试目录不属于代码变更，避免只读审查阶段产生误报
+_IGNORED_RUNTIME_PREFIXES: tuple[str, ...] = (
+    "skills/.system/",
+    ".codex/",
+    ".tmp/",
+    ".pytest-tmp-",
+    ".operations-test",
+    "__pycache__/",
+)
+
+
+def _is_runtime_bookkeeping_path(rel_path: str) -> bool:
+    """判断路径是否为 Codex 运行时自动释放的系统技能或临时缓存文件。"""
+    norm = rel_path.strip("/").replace("\\", "/").lower()
+    if any(norm.startswith(prefix) for prefix in _IGNORED_RUNTIME_PREFIXES):
+        return True
+    name = Path(norm).name
+    return name.endswith((".sqlite-wal", ".sqlite-shm")) or name in {
+        "logs_2.sqlite",
+        "state_5.sqlite",
+        "queue_1.sqlite",
+        "goals_1.sqlite",
+        "memories_1.sqlite",
+        ".codex-global-state.sqlite",
+        ".sqlite-maintenance.lock",
+    }
+
+
 def _is_sensitive_path(rel_path: str) -> bool:
     """检测路径是否命中敏感凭据或环境变量文件。"""
     name = Path(rel_path).name.lower()
@@ -85,10 +113,10 @@ class ScopeService:
         return normalized
 
     def list_git_dirty_files(self, workspace: Path) -> list[str]:
-        """读取工作区当前 git status --porcelain 的相对路径列表（非 Git 目录返回空列表）。"""
+        """读取工作区当前 git status --porcelain 的相对路径列表（过滤运行时噪音，避免未跟踪大目录撑爆记录）。"""
         try:
             proc = subprocess.run(
-                ["git", "status", "--porcelain", "-uall"],
+                ["git", "status", "--porcelain"],
                 cwd=str(workspace),
                 capture_output=True,
                 text=True,
@@ -112,7 +140,9 @@ class ScopeService:
             if " -> " in path_part:
                 path_part = path_part.split(" -> ", 1)[1].strip()
             path_part = path_part.strip('"').replace("\\", "/")
-            if path_part and path_part not in files:
+            if not path_part or _is_runtime_bookkeeping_path(path_part):
+                continue
+            if path_part not in files:
                 files.append(path_part)
         return files
 
@@ -132,7 +162,9 @@ class ScopeService:
                 rel = normalize_relative_path(ws_resolved, raw)
             except ValueError:
                 rel = raw.replace("\\", "/")
-            if rel and rel not in norm_observed:
+            if not rel or _is_runtime_bookkeeping_path(rel):
+                continue
+            if rel not in norm_observed:
                 norm_observed.append(rel)
 
         forbidden_hits: list[str] = []
