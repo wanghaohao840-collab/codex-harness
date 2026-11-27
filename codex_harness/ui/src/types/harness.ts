@@ -83,6 +83,7 @@ export interface SessionSummary {
   source_kind: 'harness' | 'codex_session';
   project_name: string;
   workspace: string;
+  worktree_name?: string | null;
   title: string;
   model?: string | null;
   effort?: string | null;
@@ -92,6 +93,7 @@ export interface SessionSummary {
   started_at?: string | null;
   updated_at?: string | null;
   updated_ts: number;
+  latest_activity_ts?: number;
   originator?: string | null;
   is_subagent: boolean;
   parent_thread_id?: string | null;
@@ -102,12 +104,15 @@ export interface SessionSummary {
   command_count: number;
   file_count: number;
   scope_status: ScopeAuditStatus;
+  child_count?: number;
+  child_sessions?: SessionSummary[];
 }
 
 export interface ProjectSessionGroup {
   project_name: string;
   workspace: string;
   session_count: number;
+  total_thread_count?: number;
   running_count: number;
   latest_updated_ts: number;
   sessions: SessionSummary[];

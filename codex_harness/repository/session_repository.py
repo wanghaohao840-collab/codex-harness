@@ -44,8 +44,22 @@ def _normalize_path_display(raw_path: str | None) -> str:
     return cleaned.replace("/", os.sep)
 
 
+def derive_worktree_name(workspace: str | None) -> str | None:
+    """若工作目录属于 Codex worktree，则提取对应的 worktree 分支/目录名。"""
+    cleaned = _normalize_path_display(workspace)
+    if not cleaned:
+        return None
+    parts = [part for part in re.split(r"[\\/]+", cleaned) if part]
+    lower_parts = [part.lower() for part in parts]
+    if "worktrees" in lower_parts:
+        idx = lower_parts.index("worktrees")
+        if idx + 2 < len(parts):
+            return parts[idx + 1]
+    return None
+
+
 def derive_project_name(workspace: str | None) -> str:
-    """根据工作目录派生左侧项目树分组名称，自动识别 Codex worktree 目录。"""
+    """根据工作目录派生左侧项目树分组名称，自动将 worktree 归并回主仓库项目名。"""
     cleaned = _normalize_path_display(workspace)
     if not cleaned:
         return "未归类工作区"
@@ -56,7 +70,7 @@ def derive_project_name(workspace: str | None) -> str:
     if "worktrees" in lower_parts:
         idx = lower_parts.index("worktrees")
         if idx + 2 < len(parts):
-            return f"{parts[idx + 2]} ({parts[idx + 1]})"
+            return parts[idx + 2]
     return parts[-1]
 
 
@@ -145,10 +159,10 @@ def _clean_prompt_text(raw_text: str) -> str:
 
 
 def _make_title_from_prompt(prompt: str, fallback: str) -> str:
-    """从首条有效提示词生成左侧列表标题。"""
+    """从首条有效提示词生成左侧列表标题，清除行尾多余的 Markdown 硬换行反斜杠。"""
     cleaned = _clean_prompt_text(prompt)
     for raw_line in cleaned.splitlines():
-        line = raw_line.strip().lstrip("#").strip()
+        line = raw_line.strip().lstrip("#").strip().rstrip("\\").strip()
         if line and not line.startswith("```") and not line.startswith("来自 ") and not line.startswith("<"):
             return line[:_MAX_PROMPT_TITLE] + ("..." if len(line) > _MAX_PROMPT_TITLE else "")
     return fallback
@@ -633,6 +647,7 @@ class SessionRepository:
             source_kind="codex_session",
             project_name=derive_project_name(workspace),
             workspace=workspace or "未知路径",
+            worktree_name=derive_worktree_name(workspace),
             title=title,
             model=latest_model,
             effort=latest_effort,
@@ -642,6 +657,7 @@ class SessionRepository:
             started_at=started_at or mtime_iso,
             updated_at=mtime_iso,
             updated_ts=stat.st_mtime,
+            latest_activity_ts=stat.st_mtime,
             originator=originator,
             is_subagent=is_subagent,
             parent_thread_id=parent_thread_id,

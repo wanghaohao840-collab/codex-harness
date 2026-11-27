@@ -600,6 +600,105 @@ def test_session_repository_filters_root_heartbeat_and_cleans_reasoning_and_xml(
     assert sub_items[0].subagent.agent_path == "/root/ops"
 
 
+def test_monitor_nests_subagents_under_root_conversation_and_merges_worktrees(tmp_path: Path) -> None:
+    """同一对话历史窗口的子代理应嵌套在主对话下，且 worktree 会话应归并回主项目名。"""
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    sessions_root = tmp_path / "sessions"
+    sessions_root.mkdir()
+
+    root_file = sessions_root / "rollout-root.jsonl"
+    root_file.write_text(
+        "\n".join(
+            json.dumps(x, ensure_ascii=False)
+            for x in [
+                {
+                    "timestamp": "2026-11-27T06:00:00Z",
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "conv-root-1",
+                        "cwd": "D:\\python_self_agent",
+                        "originator": "Codex Desktop",
+                        "thread_source": "user",
+                    },
+                },
+                {
+                    "timestamp": "2026-11-27T06:00:01Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "turn_id": "t1",
+                        "item": {"type": "UserMessage", "content": [{"type": "text", "text": "一、逐项核对总览\\"}]},
+                    },
+                },
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    sub_file = sessions_root / "rollout-sub.jsonl"
+    sub_file.write_text(
+        "\n".join(
+            json.dumps(x, ensure_ascii=False)
+            for x in [
+                {
+                    "timestamp": "2026-11-27T06:05:00Z",
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "conv-sub-1",
+                        "cwd": "C:\\worktrees\\release13\\python_self_agent",
+                        "originator": "Codex Desktop",
+                        "thread_source": "subagent",
+                        "parent_thread_id": "conv-root-1",
+                        "agent_nickname": "Popper",
+                    },
+                },
+                {
+                    "timestamp": "2026-11-27T06:05:01Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "turn_id": "t1",
+                        "item": {
+                            "type": "AgentMessage",
+                            "phase": "commentary",
+                            "content": [{"type": "Text", "text": "检查备份与恢复脚本"}],
+                        },
+                    },
+                },
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monitor = MonitorService(
+        workspace=ws,
+        session_repo=SessionRepository(session_roots=[sessions_root]),
+        dispatch_repo=DispatchRepository(tmp_path / "data"),
+        packet_repo=PacketRepository(ws),
+    )
+
+    snap = monitor.get_dashboard_snapshot()
+    assert len(snap.project_groups) == 1
+    grp = snap.project_groups[0]
+    assert grp.project_name == "python_self_agent"
+    assert grp.session_count == 1
+    assert grp.total_thread_count == 2
+    root_node = grp.sessions[0]
+    assert root_node.title == "一、逐项核对总览"
+    assert root_node.child_count == 1
+    assert root_node.child_sessions[0].agent_nickname == "Popper"
+    assert root_node.child_sessions[0].worktree_name == "release13"
+
+    # 搜索子代理关键字时仍保留父对话窗口并展示命中的子代理
+    search_snap = monitor.get_dashboard_snapshot(query="Popper")
+    assert len(search_snap.project_groups) == 1
+    assert search_snap.project_groups[0].sessions[0].session_id == "conv-root-1"
+    assert len(search_snap.project_groups[0].sessions[0].child_sessions) == 1
+
+
 def test_install_plugin_generates_valid_bundle(tmp_path: Path) -> None:
     """验证 install_plugin 生成完整的 plugin.json、mcp_config.json、launcher 与单文件 HTML。"""
     from codex_harness.install_plugin import install_plugin

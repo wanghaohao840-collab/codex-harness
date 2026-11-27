@@ -130,12 +130,13 @@ class SessionTurn(BaseModel):
 
 
 class SessionSummary(BaseModel):
-    """左侧项目会话树的轻量摘要条目。"""
+    """左侧项目会话树的轻量摘要条目（主对话窗口可嵌套子代理列表）。"""
 
     session_id: str
     source_kind: Literal["harness", "codex_session"]
     project_name: str
     workspace: str
+    worktree_name: str | None = None
     title: str
     model: str | None = None
     effort: str | None = None
@@ -145,6 +146,7 @@ class SessionSummary(BaseModel):
     started_at: str | None = None
     updated_at: str | None = None
     updated_ts: float = 0.0
+    latest_activity_ts: float = 0.0
     originator: str | None = None
     is_subagent: bool = False
     parent_thread_id: str | None = None
@@ -155,14 +157,20 @@ class SessionSummary(BaseModel):
     command_count: int = 0
     file_count: int = 0
     scope_status: ScopeAuditStatus = ScopeAuditStatus.UNCHECKED
+    child_count: int = 0
+    child_sessions: list[SessionSummary] = Field(default_factory=list)
+
+
+SessionSummary.model_rebuild()
 
 
 class ProjectSessionGroup(BaseModel):
-    """左侧栏按工作区聚合的项目分组。"""
+    """左侧栏按工作区聚合的项目分组（session_count 为顶层对话窗口数）。"""
 
     project_name: str
     workspace: str
     session_count: int
+    total_thread_count: int = 0
     running_count: int = 0
     latest_updated_ts: float = 0.0
     sessions: list[SessionSummary] = Field(default_factory=list)

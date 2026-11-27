@@ -36,6 +36,63 @@ const toggleAuxResponseSchema = z
   .passthrough();
 
 /**
+ * 解析十六进制或 rgb(...) 背景色亮度，避免第三方主题插件注入浅色背景变量时
+ * 宿主仍上报 theme="dark" 导致黑底黑字对比度错乱。
+ */
+function inferThemeFromBgColor(rawColor?: string): 'light' | 'dark' | null {
+  if (!rawColor) return null;
+  const trimmed = rawColor.trim().toLowerCase();
+  let r: number | null = null;
+  let g: number | null = null;
+  let b: number | null = null;
+
+  const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6})$/.exec(trimmed);
+  if (hexMatch) {
+    const hex = hexMatch[1];
+    if (hex.length === 3) {
+      r = parseInt(hex[0] + hex[0], 16);
+      g = parseInt(hex[1] + hex[1], 16);
+      b = parseInt(hex[2] + hex[2], 16);
+    } else {
+      r = parseInt(hex.slice(0, 2), 16);
+      g = parseInt(hex.slice(2, 4), 16);
+      b = parseInt(hex.slice(4, 6), 16);
+    }
+  } else {
+    const rgbMatch = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/.exec(trimmed);
+    if (rgbMatch) {
+      r = Number(rgbMatch[1]);
+      g = Number(rgbMatch[2]);
+      b = Number(rgbMatch[3]);
+    }
+  }
+
+  if (r === null || g === null || b === null) return null;
+  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  return luminance < 0.45 ? 'dark' : 'light';
+}
+
+type HostStyleVariables = Parameters<typeof applyHostStyleVariables>[0];
+
+function applyResolvedHostTheme(
+  reportedTheme: string | undefined,
+  variables: HostStyleVariables | undefined,
+  setHostTheme: (theme: 'light' | 'dark') => void,
+): void {
+  if (variables) {
+    applyHostStyleVariables(variables);
+  }
+  const bgVar = (variables as Record<string, string | undefined> | undefined)?.[
+    '--color-background-primary'
+  ];
+  const inferred = inferThemeFromBgColor(bgVar);
+  const resolved: 'light' | 'dark' =
+    inferred ?? (reportedTheme === 'dark' ? 'dark' : 'light');
+  applyDocumentTheme(resolved);
+  setHostTheme(resolved);
+}
+
+/**
  * 封装 @modelcontextprotocol/ext-apps 生命周期、宿主主题变量同步、
  * 服务端 app-only 工具调用及 Antigravity 侧边栏文件打开扩展。
  */
@@ -72,13 +129,7 @@ export function useMcpApp(): UseMcpAppResult {
     };
 
     app.onhostcontextchanged = (ctx) => {
-      if (ctx?.theme === 'dark' || ctx?.theme === 'light') {
-        applyDocumentTheme(ctx.theme);
-        setHostTheme(ctx.theme);
-      }
-      if (ctx?.styles?.variables) {
-        applyHostStyleVariables(ctx.styles.variables);
-      }
+      applyResolvedHostTheme(ctx?.theme, ctx?.styles?.variables, setHostTheme);
     };
 
     let active = true;
@@ -87,13 +138,7 @@ export function useMcpApp(): UseMcpAppResult {
       .then(() => {
         if (!active) return;
         const ctx = app.getHostContext();
-        if (ctx?.theme === 'dark' || ctx?.theme === 'light') {
-          applyDocumentTheme(ctx.theme);
-          setHostTheme(ctx.theme);
-        }
-        if (ctx?.styles?.variables) {
-          applyHostStyleVariables(ctx.styles.variables);
-        }
+        applyResolvedHostTheme(ctx?.theme, ctx?.styles?.variables, setHostTheme);
         const caps = app.getHostCapabilities() as Record<string, unknown> | undefined;
         setCanSendMessage(Boolean(caps && caps.message));
         setConnected(true);
