@@ -49,7 +49,10 @@ class MonitorService:
         self._packet_repo = packet_repo
 
     def _delegation_doc_path(self) -> str | None:
-        for rel in ("docs/agent-workflow/codex-delegation.md", "docs/codex-delegation.md"):
+        for rel in (
+            Path("docs") / "agent-workflow" / "codex-delegation.md",
+            Path("docs") / "codex-delegation.md",
+        ):
             doc = self._workspace / rel
             if doc.exists():
                 return str(doc.resolve())
@@ -67,6 +70,7 @@ class MonitorService:
         updated_iso = latest.completed_at or latest.started_at
         updated_ts = _parse_iso_ts(updated_iso)
         scope_status = latest.scope_audit.status if latest.scope_audit else ScopeAuditStatus.UNCHECKED
+        effective_parent = next((r.parent_thread_id for r in reversed(rounds) if r.parent_thread_id), None)
         return SessionSummary(
             session_id=latest.session_id,
             source_kind="harness",
@@ -84,6 +88,8 @@ class MonitorService:
             updated_ts=updated_ts,
             latest_activity_ts=updated_ts,
             originator=f"{latest.source_agent} → Codex",
+            is_subagent=bool(effective_parent),
+            parent_thread_id=effective_parent,
             packet_id=latest.packet_id,
             run_id=latest.run_id,
             codex_thread_id=latest.codex_thread_id,

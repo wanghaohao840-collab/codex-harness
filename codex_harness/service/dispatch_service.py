@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -9,13 +10,18 @@ import subprocess
 import threading
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
 from codex_harness.model.entities import DispatchStatus, SandboxMode, TaskType
 from codex_harness.repository.dispatch_repository import DispatchRepository
 from codex_harness.repository.packet_repository import PacketRepository
-from codex_harness.repository.session_repository import derive_project_name, parse_exec_events_file
+from codex_harness.repository.session_repository import (
+    SessionRepository,
+    derive_project_name,
+    parse_exec_events_file,
+)
 from codex_harness.schema.contracts import (
     DispatchRequest,
     DispatchResponse,
@@ -75,12 +81,14 @@ class DispatchService:
         routing_service: RoutingService,
         scope_service: ScopeService,
         spec_inference_service: SpecInferenceService | None = None,
+        session_repo: SessionRepository | None = None,
     ) -> None:
         self._default_workspace = default_workspace.resolve()
         self._dispatch_repo = dispatch_repo
         self._routing_service = routing_service
         self._scope_service = scope_service
         self._spec_inference_service = spec_inference_service
+        self._session_repo = session_repo
         self._lock = threading.RLock()
         self._active_procs: dict[str, subprocess.Popen[str]] = {}
         self._cancelled_runs: set[str] = set()
@@ -320,6 +328,7 @@ class DispatchService:
         session_id = f"harness-{uuid.uuid4().hex[:12]}"
         round_number = 1
         resume_thread_id = req.resume_codex_thread_id
+        inherited_parent_thread_id: str | None = None
         if req.resume_run_id:
             prev = self._dispatch_repo.get(req.resume_run_id)
             if prev is None:
@@ -327,6 +336,10 @@ class DispatchService:
             session_id = prev.session_id
             existing_rounds = self._dispatch_repo.list_by_session(session_id)
             round_number = (existing_rounds[-1].round_number + 1) if existing_rounds else (prev.round_number + 1)
+            inherited_parent_thread_id = prev.parent_thread_id or next(
+                (r.parent_thread_id for r in reversed(existing_rounds) if r.parent_thread_id),
+                None,
+            )
             if not resume_thread_id:
                 resume_thread_id = prev.codex_thread_id
 
@@ -386,6 +399,7 @@ class DispatchService:
             compiled_prompt=compiled_prompt,
             status=DispatchStatus.RUNNING,
             codex_thread_id=resume_thread_id,
+            parent_thread_id=inherited_parent_thread_id,
             started_at=_utc_now_iso(),
             baseline_dirty_files=baseline_dirty,
             events_file=str(events_file),
@@ -394,7 +408,7 @@ class DispatchService:
 
         worker = threading.Thread(
             target=self._run_codex_process,
-            args=(record, cmd_preview, workspace),
+            args=(record, codex_bin, cmd_preview, workspace, resume_thread_id),
             name=f"codex-dispatch-{run_id}",
             daemon=True,
         )
@@ -411,68 +425,193 @@ class DispatchService:
             message=f"已向 Codex ({routing.model} · {routing.effort.value}) 派发第 {round_number} 轮任务，可在右侧 Codex Harness 面板实时监控。",
         )
 
-    def _run_codex_process(
+    @staticmethod
+    def _is_thread_writer_conflict(text: str) -> bool:
+        """检测 Codex 线程是否因被 Codex Desktop 打开而触发单写入者租约冲突。"""
+        lower = text.lower()
+        return "already has an active writer" in lower or "thread-store conflict" in lower
+
+    def _build_inherited_context_block(self, thread_id: str) -> str:
+        """当原线程被 Codex Desktop 占用时，从只读会话文件提炼上下文交接摘要，确保新线程无缝接续。"""
+        lines: list[str] = [
+            f"## Inherited Context (forked because thread `{thread_id}` is locked by an active Codex Desktop writer)",
+        ]
+        if self._session_repo is None:
+            lines.append("Continue the objective below independently in this fresh thread without relying on in-memory history.")
+            return "\n".join(lines) + "\n\n"
+
+        detail = self._session_repo.get_session_detail(thread_id)
+        if detail is None:
+            lines.append("Continue the objective below independently in this fresh thread.")
+            return "\n".join(lines) + "\n\n"
+
+        lines.append(f"- Original conversation title: {detail.summary.title}")
+        recent_files: list[str] = []
+        recent_notes: list[str] = []
+        for turn in detail.turns[-3:]:
+            for fpath in turn.changed_files:
+                if fpath not in recent_files:
+                    recent_files.append(fpath)
+            if turn.final_answer:
+                recent_notes.append(f"Turn {turn.turn_index} reply: {turn.final_answer[:450]}")
+            else:
+                narrs = [it.text for it in turn.timeline if it.kind == "narration" and it.text]
+                if narrs:
+                    recent_notes.append(f"Turn {turn.turn_index} latest update: {narrs[-1][:450]}")
+        if recent_files:
+            lines.append(f"- Recently touched files: {', '.join(recent_files[:10])}")
+        for note in recent_notes[-3:]:
+            lines.append(f"- {note}")
+        return "\n".join(lines) + "\n\n"
+
+    def _execute_single_attempt(
         self,
         record: DispatchRoundRecord,
         cmd: list[str],
+        prompt_text: str,
         workspace: Path,
+        events_path: Path,
+        start_mono: float,
+    ) -> tuple[int, list[str]]:
+        """执行单次 codex exec 子进程调用并流式落盘 stdout 事件。"""
+        # 使用滑动尾部窗口保留最新 stderr，防止早期诊断日志淹没末尾核心错误（如 thread-store conflict）
+        stderr_tail: deque[str] = deque(maxlen=120)
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(workspace),
+            env=self._build_child_env(workspace),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=creation_flags,
+        )
+        with self._lock:
+            self._active_procs[record.run_id] = proc
+        record.pid = proc.pid
+        self._dispatch_repo.save(record)
+
+        if proc.stdin is not None:
+            try:
+                proc.stdin.write(prompt_text)
+                proc.stdin.close()
+            except OSError as exc:
+                LOGGER.warning("Failed writing prompt to stdin for %s: %s", record.run_id, exc)
+
+        def drain_stderr() -> None:
+            if proc.stderr is None:
+                return
+            for line in proc.stderr:
+                clean = line.rstrip("\r\n")
+                if clean:
+                    stderr_tail.append(clean)
+
+        stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
+        stderr_thread.start()
+
+        last_sync = 0.0
+        if proc.stdout is not None:
+            for raw_line in proc.stdout:
+                self._dispatch_repo.append_event_line(record.run_id, raw_line)
+                now_mono = time.monotonic()
+                if now_mono - last_sync >= 0.8:
+                    self._sync_progress_from_events(record, events_path, start_mono)
+                    last_sync = now_mono
+
+        exit_code = proc.wait()
+        stderr_thread.join(timeout=3.0)
+        return exit_code, list(stderr_tail)
+
+    def _run_codex_process(
+        self,
+        record: DispatchRoundRecord,
+        codex_bin: str,
+        cmd: list[str],
+        workspace: Path,
+        resume_thread_id: str | None = None,
     ) -> None:
-        """后台运行 codex exec 子进程，持续落盘事件并刷新统计与范围审计。"""
+        """后台运行 codex exec 子进程；若 resume 遇桌面端写锁冲突则自动继承上下文新开线程重试一次。"""
         start_mono = time.monotonic()
         events_path = self._dispatch_repo.events_path(record.run_id)
-        stderr_lines: list[str] = []
 
         try:
-            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(workspace),
-                env=self._build_child_env(workspace),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                creationflags=creation_flags,
+            exit_code, stderr_lines = self._execute_single_attempt(
+                record=record,
+                cmd=cmd,
+                prompt_text=record.compiled_prompt,
+                workspace=workspace,
+                events_path=events_path,
+                start_mono=start_mono,
             )
-            with self._lock:
-                self._active_procs[record.run_id] = proc
-            record.pid = proc.pid
-            self._dispatch_repo.save(record)
-
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.write(record.compiled_prompt)
-                    proc.stdin.close()
-                except OSError as exc:
-                    LOGGER.warning("Failed writing prompt to stdin for %s: %s", record.run_id, exc)
-
-            def drain_stderr() -> None:
-                if proc.stderr is None:
-                    return
-                for line in proc.stderr:
-                    clean = line.rstrip("\r\n")
-                    if clean and len(stderr_lines) < 60:
-                        stderr_lines.append(clean)
-
-            stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
-            stderr_thread.start()
-
-            last_sync = 0.0
-            if proc.stdout is not None:
-                for raw_line in proc.stdout:
-                    self._dispatch_repo.append_event_line(record.run_id, raw_line)
-                    now_mono = time.monotonic()
-                    if now_mono - last_sync >= 0.8:
-                        self._sync_progress_from_events(record, events_path, start_mono)
-                        last_sync = now_mono
-
-            exit_code = proc.wait()
-            stderr_thread.join(timeout=3.0)
-
             self._sync_progress_from_events(record, events_path, start_mono)
+
+            with self._lock:
+                was_cancelled = record.run_id in self._cancelled_runs
+
+            combined_err = "\n".join([*stderr_lines, record.error_message or ""])
+            if (
+                not was_cancelled
+                and exit_code != 0
+                and resume_thread_id
+                and self._is_thread_writer_conflict(combined_err)
+            ):
+                LOGGER.info(
+                    "Thread %s locked by active writer; forking fresh codex exec with inherited context for %s",
+                    resume_thread_id,
+                    record.run_id,
+                )
+                # 清空被锁拒绝的旧事件与错误态，保留父线程归属并注入上下文交接摘要
+                try:
+                    if events_path.exists():
+                        events_path.unlink()
+                except OSError:
+                    pass
+                record.parent_thread_id = resume_thread_id
+                record.fallback_from_locked_thread = resume_thread_id
+                record.codex_thread_id = None
+                record.error_message = None
+                record.command_count = 0
+                record.changed_files = []
+                record.file_count = 0
+
+                notice_event = json.dumps(
+                    {
+                        "type": "item.completed",
+                        "item": {
+                            "id": "harness-fork-note",
+                            "type": "reasoning",
+                            "text": (
+                                f"原 Codex 线程 {resume_thread_id[:12]} 正在被 Codex Desktop 占用写入锁，"
+                                "已自动继承该会话上下文并新开独立线程继续执行。"
+                            ),
+                        },
+                    },
+                    ensure_ascii=False,
+                )
+                self._dispatch_repo.append_event_line(record.run_id, notice_event)
+                self._dispatch_repo.save(record)
+
+                inherited_prompt = self._build_inherited_context_block(resume_thread_id) + record.compiled_prompt
+                fresh_cmd = self._build_codex_command(
+                    codex_bin=codex_bin,
+                    workspace=workspace,
+                    routing=record.routing,
+                    resume_thread_id=None,
+                )
+                exit_code, stderr_lines = self._execute_single_attempt(
+                    record=record,
+                    cmd=fresh_cmd,
+                    prompt_text=inherited_prompt,
+                    workspace=workspace,
+                    events_path=events_path,
+                    start_mono=start_mono,
+                )
+                self._sync_progress_from_events(record, events_path, start_mono)
+
             record.exit_code = exit_code
             record.completed_at = _utc_now_iso()
             record.duration_ms = int((time.monotonic() - start_mono) * 1000)

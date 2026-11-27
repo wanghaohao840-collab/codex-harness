@@ -822,6 +822,180 @@ def test_dispatch_command_overrides_codex_home_isolation_and_error_dedup(tmp_pat
     assert parsed["error_message"] == "Unknown parameter: 'tools[32].index_gated_web_access'. (unknown_parameter)"
 
 
+def test_dispatch_auto_forks_on_active_writer_thread_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """续轮目标线程被 Codex Desktop 占用写锁时，应自动继承上下文新开线程并归入原对话树。"""
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir()
+    data_dir = tmp_path / "data"
+
+    # 准备一个被桌面端锁定的原始 Codex 会话
+    locked_id = "locked-thread-001"
+    rollout = sessions_dir / "rollout-locked-001.jsonl"
+    rollout_lines = [
+        {
+            "timestamp": "2026-11-27T10:00:00Z",
+            "type": "session_meta",
+            "payload": {
+                "id": locked_id,
+                "cwd": str(ws),
+                "originator": "Codex Desktop",
+                "thread_source": "user",
+            },
+        },
+        {
+            "timestamp": "2026-11-27T10:00:01Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "turn_id": "t1",
+                "item": {
+                    "type": "UserMessage",
+                    "content": [{"type": "text", "text": "核对 Worker 租约并发拒写边界"}],
+                },
+            },
+        },
+        {
+            "timestamp": "2026-11-27T10:00:05Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "turn_id": "t1",
+                "item": {
+                    "type": "FileChange",
+                    "changes": {str(ws / "app" / "qa_worker.py"): {"type": "update", "unified_diff": "@@ -1 +1 @@"}},
+                },
+            },
+        },
+        {
+            "timestamp": "2026-11-27T10:00:09Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "turn_id": "t1",
+                "duration_ms": 8000,
+                "last_agent_message": "已完成第一轮租约竞态排查，待补充回归测试。",
+            },
+        },
+    ]
+    rollout.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in rollout_lines) + "\n", encoding="utf-8")
+
+    session_repo = SessionRepository(session_roots=[sessions_dir])
+    dispatch_repo = DispatchRepository(data_dir)
+    routing_svc = RoutingService()
+    scope_svc = ScopeService()
+    dispatch_svc = DispatchService(
+        default_workspace=ws,
+        dispatch_repo=dispatch_repo,
+        routing_service=routing_svc,
+        scope_service=scope_svc,
+        session_repo=session_repo,
+    )
+
+    routing = routing_svc.resolve(RoutingRequest(task_type=TaskType.REVIEW_CONCURRENCY))
+    record = DispatchRoundRecord(
+        run_id="run-lock-001",
+        session_id="harness-lock-001",
+        round_number=1,
+        title="核对 Worker 租约并发拒写边界",
+        workspace=str(ws),
+        project_name=ws.name,
+        routing=routing,
+        compiled_prompt="# Antigravity -> Codex Explicit Dispatch\n## Objective\n复查迟到写入拒写路径。\n",
+        status=DispatchStatus.RUNNING,
+        codex_thread_id=locked_id,
+        started_at="2026-11-27T10:27:58Z",
+        events_file=str(dispatch_repo.events_path("run-lock-001")),
+    )
+    dispatch_repo.save(record)
+
+    calls: list[dict[str, object]] = []
+
+    def fake_attempt(
+        self: DispatchService,
+        record: DispatchRoundRecord,
+        cmd: list[str],
+        prompt_text: str,
+        workspace: Path,
+        events_path: Path,
+        start_mono: float,
+    ) -> tuple[int, list[str]]:
+        calls.append({"cmd": list(cmd), "prompt": prompt_text})
+        if len(calls) == 1:
+            return (
+                1,
+                [
+                    f"2026-11-27T10:27:58.512Z ERROR codex_core::session: thread-store conflict: thread {locked_id} already has an active writer",
+                    f"Error: thread/resume: thread/resume failed: thread {locked_id} already has an active writer (code -32600)",
+                ],
+            )
+        dispatch_repo.append_event_line(
+            record.run_id,
+            json.dumps({"type": "thread.started", "thread_id": "fresh-thread-999"}),
+        )
+        dispatch_repo.append_event_line(
+            record.run_id,
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {"id": "m1", "type": "agent_message", "text": "LOCK_FALLBACK_VERIFIED"},
+                }
+            ),
+        )
+        return 0, []
+
+    monkeypatch.setattr(DispatchService, "_execute_single_attempt", fake_attempt)
+    resume_cmd = dispatch_svc._build_codex_command("codex.exe", ws, routing, resume_thread_id=locked_id)
+    dispatch_svc._run_codex_process(
+        record=record,
+        codex_bin="codex.exe",
+        cmd=resume_cmd,
+        workspace=ws,
+        resume_thread_id=locked_id,
+    )
+
+    assert len(calls) == 2
+    assert "resume" in calls[0]["cmd"]  # type: ignore[operator]
+    assert "resume" not in calls[1]["cmd"]  # type: ignore[operator]
+    retry_prompt = str(calls[1]["prompt"])
+    assert "Inherited Context" in retry_prompt
+    assert "核对 Worker 租约并发拒写边界" in retry_prompt
+    assert "app/qa_worker.py" in retry_prompt or "qa_worker.py" in retry_prompt
+    assert "已完成第一轮租约竞态排查" in retry_prompt
+
+    saved = dispatch_repo.get("run-lock-001")
+    assert saved is not None
+    assert saved.status == DispatchStatus.COMPLETED
+    assert saved.codex_thread_id == "fresh-thread-999"
+    assert saved.parent_thread_id == locked_id
+    assert saved.fallback_from_locked_thread == locked_id
+    assert saved.error_message is None
+    assert saved.final_answer == "LOCK_FALLBACK_VERIFIED"
+
+    # 事件流中写入了合法 JSON 提示节点，而非报错残留
+    parsed_ev = parse_exec_events_file(dispatch_repo.events_path("run-lock-001"))
+    assert parsed_ev["error_message"] is None
+    assert any(it.kind == "reasoning" and "写入锁" in (it.text or "") for it in parsed_ev["timeline"])
+
+    # 监控侧栏应将该自动新开的 Harness 会话嵌套归入原锁定对话窗口下
+    monitor = MonitorService(
+        workspace=ws,
+        session_repo=session_repo,
+        dispatch_repo=dispatch_repo,
+        packet_repo=PacketRepository(ws),
+    )
+    snap = monitor.get_dashboard_snapshot()
+    assert len(snap.project_groups) == 1
+    roots = snap.project_groups[0].sessions
+    assert len(roots) == 1
+    assert roots[0].session_id == locked_id
+    assert roots[0].child_count == 1
+    assert roots[0].child_sessions[0].session_id == "harness-lock-001"
+
+
 def test_install_plugin_generates_valid_bundle(tmp_path: Path) -> None:
     """验证 install_plugin 生成完整的 plugin.json、mcp_config.json、launcher 与单文件 HTML。"""
     from codex_harness.install_plugin import install_plugin

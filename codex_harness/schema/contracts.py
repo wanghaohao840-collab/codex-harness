@@ -322,6 +322,8 @@ class DispatchRoundRecord(BaseModel):
     status: DispatchStatus = DispatchStatus.QUEUED
     pid: int | None = None
     codex_thread_id: str | None = None
+    parent_thread_id: str | None = None
+    fallback_from_locked_thread: str | None = None
     started_at: str
     completed_at: str | None = None
     duration_ms: int | None = None

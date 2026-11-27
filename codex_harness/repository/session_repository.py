@@ -759,6 +759,10 @@ class SessionRepository:
                         self._index_by_id[session_id] = path
                         break
             if target is None or not target.exists():
+                # 兜底建立 session_id 索引，避免首次直接按 ID 读取详情时因未扫描目录返回 None
+                self.list_sessions(limit=500)
+                target = self._index_by_id.get(session_id)
+            if target is None or not target.exists():
                 return None
 
             key = str(target.resolve())

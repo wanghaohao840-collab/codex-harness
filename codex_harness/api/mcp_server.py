@@ -604,6 +604,7 @@ def build_default_server(
         routing_service=routing_service,
         scope_service=scope_service,
         spec_inference_service=spec_inference_service,
+        session_repo=session_repo,
     )
     monitor_service = MonitorService(
         workspace=workspace,
